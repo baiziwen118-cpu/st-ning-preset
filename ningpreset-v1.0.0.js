@@ -1,0 +1,7002 @@
+(function () {
+  'use strict';
+
+  const VERSION = '1.0.0';
+  const APP_NAME = '宁宁预设缝合助手';
+  const STORAGE_KEY = 'nnpr_manager_store_v1';
+  const BACKUP_STORAGE_KEY = 'nnpr_manager_store_v1_autobak';
+  const ROOT_ID = 'nnpr-root';
+  const STYLE_ID = 'nnpr-style';
+  const WAND_BTN_ID = 'nnpr-wand-btn';
+  const EXT_PANEL_ID = 'nnpr-ext-panel';
+  const FLOAT_BTN_ID = 'nnpr-float-btn';
+  const PAGE_SIZE = 30;
+
+  // SillyTavern / 酒馆助手系统与占位提示词 ID（不可删除、不可重复插入）
+  const SYSTEM_PROMPT_IDS = new Set(['main', 'nsfw', 'jailbreak', 'enhanceDefinitions']);
+  const PLACEHOLDER_PROMPT_IDS = new Set([
+    'worldInfoBefore',
+    'personaDescription',
+    'charDescription',
+    'charPersonality',
+    'scenario',
+    'worldInfoAfter',
+    'dialogueExamples',
+    'chatHistory',
+  ]);
+
+  const WIN = (function () {
+    try {
+      return window.parent && window.parent.document ? window.parent : window;
+    } catch {
+      return window;
+    }
+  })();
+  const DOC = WIN.document;
+
+  function getTH() {
+    return window.TavernHelper || WIN.TavernHelper || window;
+  }
+
+  function getSTContext() {
+    try {
+      const st = WIN.SillyTavern || window.SillyTavern;
+      if (st && typeof st.getContext === 'function') return st.getContext();
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function notify(msg, type = 'info') {
+    try {
+      const t = WIN.toastr || window.toastr;
+      if (t && typeof t[type] === 'function') {
+        t[type](msg, APP_NAME);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    console.log(`[NNPR ${type}]`, msg);
+  }
+
+  const DEFAULT_STORE = {
+    theme: 'glass-dark',
+    glassOpacity: 38,
+    glassBlur: 20,
+    buttons: {
+      wand: true,
+      extension: true,
+      floating: false,
+    },
+    floatingPos: {
+      top: 174,
+      left: null,
+      right: 16,
+      bottom: null,
+    },
+    floatingIcon: '🧵',
+    floatingSize: 44,
+    floatingIdleOpacity: 30,
+    entryViewMode: 'folder', // 'folder' | 'baibai' | 'flat'
+    subPresetUnknownRule: 'off', // 'off' | 'keep'
+    presetMaskMode: 'none', // 'none' | 'blur' | 'first' | 'hidden'
+    favorites: [],
+    scanConfig: {
+      mode: 'whitelist',
+      whitelist: [],
+      blacklist: [],
+    },
+    presets: {},
+  };
+
+  // 安全白名单清洗：确保本地持久化与备份导出绝不夹带任何 API key / token / 敏感凭据
+  const SENSITIVE_KEY_RE = /(api[_-]?key|secret|password|passwd|token|auth|cookie|credential|proxy[_-]?url|reverse[_-]?proxy|oai_settings)/i;
+
+  function sanitizePlainObject(obj, depth = 0) {
+    if (depth > 8 || obj == null) return obj;
+    if (Array.isArray(obj)) return obj.map((v) => sanitizePlainObject(v, depth + 1));
+    if (typeof obj !== 'object') return obj;
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (SENSITIVE_KEY_RE.test(k)) continue;
+      out[k] = sanitizePlainObject(v, depth + 1);
+    }
+    return out;
+  }
+
+  function normalizeStore(parsed) {
+    const src = parsed && typeof parsed === 'object' ? sanitizePlainObject(parsed) : {};
+    const presetsClean = {};
+    if (src.presets && typeof src.presets === 'object') {
+      for (const [pName, pVal] of Object.entries(src.presets)) {
+        if (!pVal || typeof pVal !== 'object') continue;
+        presetsClean[pName] = {
+          subPresets: Array.isArray(pVal.subPresets) ? pVal.subPresets : [],
+          lockedIds: Array.isArray(pVal.lockedIds) ? pVal.lockedIds.map(String) : [],
+          folders: Array.isArray(pVal.folders) ? pVal.folders : [],
+          chatBindings: pVal.chatBindings && typeof pVal.chatBindings === 'object' ? pVal.chatBindings : {},
+          charBindings: pVal.charBindings && typeof pVal.charBindings === 'object' ? pVal.charBindings : {},
+          lastChatSnapshot: pVal.lastChatSnapshot || null,
+        };
+      }
+    }
+    return {
+      theme: ['light', 'dark', 'glass-dark'].includes(src.theme) ? src.theme : DEFAULT_STORE.theme,
+      glassOpacity: Number.isFinite(Number(src.glassOpacity))
+        ? Math.max(15, Math.min(85, Number(src.glassOpacity)))
+        : DEFAULT_STORE.glassOpacity,
+      glassBlur: Number.isFinite(Number(src.glassBlur))
+        ? Math.max(4, Math.min(32, Number(src.glassBlur)))
+        : DEFAULT_STORE.glassBlur,
+      buttons: {
+        wand: src.buttons?.wand !== undefined ? Boolean(src.buttons.wand) : DEFAULT_STORE.buttons.wand,
+        extension: src.buttons?.extension !== undefined ? Boolean(src.buttons.extension) : DEFAULT_STORE.buttons.extension,
+        floating: src.buttons?.floating !== undefined ? Boolean(src.buttons.floating) : DEFAULT_STORE.buttons.floating,
+      },
+      floatingPos: {
+        top: src.floatingPos?.top ?? DEFAULT_STORE.floatingPos.top,
+        left: src.floatingPos?.left ?? DEFAULT_STORE.floatingPos.left,
+        right: src.floatingPos?.right ?? DEFAULT_STORE.floatingPos.right,
+        bottom: src.floatingPos?.bottom ?? DEFAULT_STORE.floatingPos.bottom,
+      },
+      floatingIcon:
+        typeof src.floatingIcon === 'string' && src.floatingIcon.trim()
+          ? src.floatingIcon.trim().slice(0, 4)
+          : DEFAULT_STORE.floatingIcon,
+      floatingSize: Number.isFinite(Number(src.floatingSize))
+        ? Math.max(34, Math.min(60, Number(src.floatingSize)))
+        : DEFAULT_STORE.floatingSize,
+      floatingIdleOpacity: Number.isFinite(Number(src.floatingIdleOpacity))
+        ? Math.max(10, Math.min(85, Number(src.floatingIdleOpacity)))
+        : DEFAULT_STORE.floatingIdleOpacity,
+      entryViewMode: ['folder', 'baibai', 'flat'].includes(src.entryViewMode)
+        ? src.entryViewMode
+        : DEFAULT_STORE.entryViewMode,
+      subPresetUnknownRule: src.subPresetUnknownRule === 'keep' ? 'keep' : 'off',
+      presetMaskMode: ['none', 'blur', 'first', 'hidden'].includes(src.presetMaskMode)
+        ? src.presetMaskMode
+        : 'none',
+      favorites: Array.isArray(src.favorites) ? src.favorites.map(String) : [],
+      scanConfig: {
+        mode: ['whitelist', 'blacklist', 'all'].includes(src.scanConfig?.mode)
+          ? src.scanConfig.mode
+          : 'whitelist',
+        whitelist: Array.isArray(src.scanConfig?.whitelist) ? src.scanConfig.whitelist.map(String) : [],
+        blacklist: Array.isArray(src.scanConfig?.blacklist) ? src.scanConfig.blacklist.map(String) : [],
+      },
+      presets: presetsClean,
+    };
+  }
+
+  function buildSafeExportStore() {
+    return normalizeStore(state.store);
+  }
+
+  function loadStore() {
+    try {
+      let raw = null;
+      const th = getTH();
+      if (th && typeof th.getVariables === 'function') {
+        try {
+          const gVars = th.getVariables({ type: 'global' });
+          if (gVars && gVars[STORAGE_KEY]) {
+            raw = typeof gVars[STORAGE_KEY] === 'string' ? gVars[STORAGE_KEY] : JSON.stringify(gVars[STORAGE_KEY]);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!raw) {
+        raw = WIN.localStorage.getItem(STORAGE_KEY) || WIN.localStorage.getItem(BACKUP_STORAGE_KEY);
+      }
+      if (!raw) return normalizeStore(DEFAULT_STORE);
+      const parsed = JSON.parse(raw);
+      const clean = normalizeStore(parsed);
+      try {
+        const hasData =
+          Object.keys(clean.presets).length > 0 ||
+          (Array.isArray(clean.favorites) && clean.favorites.length > 0);
+        if (hasData) {
+          WIN.localStorage.setItem(BACKUP_STORAGE_KEY, JSON.stringify(clean));
+        }
+      } catch {
+        // ignore
+      }
+      return clean;
+    } catch {
+      return normalizeStore(DEFAULT_STORE);
+    }
+  }
+
+  function saveStore() {
+    try {
+      const safe = buildSafeExportStore();
+      WIN.localStorage.setItem(STORAGE_KEY, JSON.stringify(safe));
+      const th = getTH();
+      if (th && typeof th.insertOrAssignVariables === 'function') {
+        th.insertOrAssignVariables({ [STORAGE_KEY]: safe }, { type: 'global' });
+      }
+    } catch (err) {
+      console.error('[NNPR] 保存配置失败:', err);
+    }
+  }
+
+  function getPresetStoreData(presetName) {
+    if (!state.store.presets[presetName]) {
+      state.store.presets[presetName] = {
+        subPresets: [],
+        lockedIds: [],
+        folders: [],
+        chatBindings: {},
+        charBindings: {},
+        lastChatSnapshot: null,
+      };
+    }
+    const data = state.store.presets[presetName];
+    if (!Array.isArray(data.subPresets)) data.subPresets = [];
+    if (!Array.isArray(data.lockedIds)) data.lockedIds = [];
+    if (!Array.isArray(data.folders)) data.folders = [];
+    if (!data.chatBindings || typeof data.chatBindings !== 'object') data.chatBindings = {};
+    if (!data.charBindings || typeof data.charBindings !== 'object') data.charBindings = {};
+    if (data.lastChatSnapshot === undefined) data.lastChatSnapshot = null;
+    return data;
+  }
+
+  const state = {
+    store: loadStore(),
+    isOpen: false,
+    view: 'home', // 'home' | 'preset' | 'cross' | 'settings'
+    homeSearch: '',
+    homeCollapsed: { favorites: false, current: false, all: true },
+    allPresetsLimit: PAGE_SIZE,
+    allNames: [],
+    loadedPresetName: '',
+    revealedSubIds: new Set(),
+    showLastChatEntries: false,
+    currentPreset: null,
+    presetTab: 'subpresets', // 'subpresets' | 'prompts' | 'replace'
+    prompts: [],
+    promptSearch: '',
+    promptFilter: 'all', // 'all' | 'on' | 'off' | 'locked' | 'in_chat' | 'system'
+    expandedSettingsIds: new Set(),
+    expandedPreviewIds: new Set(),
+    inlinePreviewDrafts: {},
+    promptsScrollTop: 0,
+    singleFindOpen: false,
+    singleFindText: '',
+    singleReplaceText: '',
+    singleFindCase: false,
+    // 跨预设复制面板状态
+    copyPanelId: null,
+    copyTargetSearch: '',
+    copyTargetPresets: new Set(),
+    // 新建条目表单状态
+    creatingPrompt: null,
+    showPasteImport: false,
+    pasteImportText: '',
+    // 批量多选模式状态
+    batchSelectMode: false,
+    batchSelectedIds: new Set(),
+    batchCopyOpen: false,
+    batchCopySearch: '',
+    batchCopyTargets: new Set(),
+    // 文件夹编辑状态
+    editingFolder: null,
+    folderPromptSearch: '',
+    // 柏宝箱只读分组折叠状态
+    baibaiCollapsedKeys: new Set(),
+    // 单条编辑撤回快照 & 草稿暂存
+    lastSavedSnapshots: {},
+    unsavedDrafts: {},
+    // 跨预设缝合同步与批量工具状态
+    crossTab: 'compare', // 'compare' | 'find' | 'batch' | 'scope'
+    crossScopeSearch: '',
+    crossRefPreset: '',
+    crossCompareTargets: new Set(),
+    crossCompareSearch: '',
+    crossCompareLoading: false,
+    crossCompareProgress: '',
+    crossCompareResult: null,
+    crossCompareSameCollapsed: true,
+    crossExpandedDiffKeys: new Set(),
+    crossBatchFind: '',
+    crossBatchReplace: '',
+    crossBatchScope: 'all',
+    crossBatchCase: false,
+    crossBatchLoading: false,
+    crossBatchProgress: '',
+    crossBatchPreview: null,
+    crossBatchSelectedPresets: new Set(),
+    crossMergeKey: null,
+    crossMergeDraft: '',
+    crossBatchExpandedPresets: new Set(),
+    crossBatchEditTarget: null,
+    showPresetExportBar: false,
+    expandedSubIds: new Set(),
+    showPresetAuditBar: false,
+    batchMoveFolderId: '',
+    batchNewFolderOpen: false,
+    batchNewFolderName: '',
+    batchNewFolderExclusive: false,
+    crossFindQuery: '',
+    crossFindLoading: false,
+    crossFindProgress: '',
+    crossFindResults: null,
+    editingSubPreset: null,
+    subEntrySearch: '',
+    replaceSubTab: 'single',
+    selectedPromptId: null,
+    singleDraftName: '',
+    singleDraftContent: '',
+    batchFind: '',
+    batchReplace: '',
+    batchScope: 'all',
+    batchCaseSensitive: false,
+    batchPreview: null,
+    loading: false,
+  };
+
+  let inlineSaveTimer = null;
+  let pendingPromptPatches = {};
+
+  // ===== 酒馆助手预设 API 适配层（绝不修改采样参数如 temperature / top_p） =====
+  function getPromptId(p) {
+    return String(p?.id ?? p?.identifier ?? '');
+  }
+
+  function isSystemPrompt(p) {
+    const id = getPromptId(p);
+    return SYSTEM_PROMPT_IDS.has(id);
+  }
+
+  function isPlaceholderPrompt(p) {
+    const id = getPromptId(p);
+    return PLACEHOLDER_PROMPT_IDS.has(id) || Boolean(p?.marker);
+  }
+
+  function isProtectedPrompt(p) {
+    return isSystemPrompt(p) || isPlaceholderPrompt(p);
+  }
+
+  function getPromptRole(p) {
+    const r = p?.role;
+    if (r === 'user' || r === 'assistant' || r === 'system') return r;
+    return 'system';
+  }
+
+  function getPromptPositionInfo(p) {
+    if (p?.position && typeof p.position === 'object') {
+      if (p.position.type === 'in_chat') {
+        return {
+          type: 'in_chat',
+          depth: Number.isFinite(Number(p.position.depth)) ? Number(p.position.depth) : 4,
+          order: Number.isFinite(Number(p.position.order)) ? Number(p.position.order) : 100,
+        };
+      }
+      return { type: 'relative', depth: 4, order: 100 };
+    }
+    if (Number(p?.injection_position) === 1) {
+      return {
+        type: 'in_chat',
+        depth: Number.isFinite(Number(p?.injection_depth)) ? Number(p.injection_depth) : 4,
+        order: Number.isFinite(Number(p?.injection_order)) ? Number(p.injection_order) : 100,
+      };
+    }
+    return { type: 'relative', depth: 4, order: 100 };
+  }
+
+  function applyPromptPosition(p, posInfo) {
+    if (posInfo.type === 'in_chat') {
+      const depth = Number.isFinite(Number(posInfo.depth)) ? Number(posInfo.depth) : 4;
+      const order = Number.isFinite(Number(posInfo.order)) ? Number(posInfo.order) : 100;
+      p.position = { type: 'in_chat', depth, order };
+      if ('injection_position' in p) p.injection_position = 1;
+      if ('injection_depth' in p) p.injection_depth = depth;
+      if ('injection_order' in p) p.injection_order = order;
+    } else {
+      p.position = { type: 'relative' };
+      if ('injection_position' in p) p.injection_position = 0;
+    }
+  }
+
+  const PR = {
+    getAllNames() {
+      const th = getTH();
+      if (typeof th.getPresetNames === 'function') {
+        const names = th.getPresetNames();
+        return Array.isArray(names) ? names : [];
+      }
+      try {
+        const ctx = getSTContext();
+        const pm = ctx?.getPresetManager?.('openai');
+        if (pm && typeof pm.getAllPresets === 'function') {
+          return pm.getAllPresets() || [];
+        }
+      } catch {
+        // ignore
+      }
+      return [];
+    },
+
+    getLoadedName() {
+      const th = getTH();
+      try {
+        if (typeof th.getLoadedPresetName === 'function') {
+          return th.getLoadedPresetName() || '';
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const ctx = getSTContext();
+        const pm = ctx?.getPresetManager?.('openai');
+        if (pm && typeof pm.getSelectedPresetName === 'function') {
+          return pm.getSelectedPresetName() || '';
+        }
+      } catch {
+        // ignore
+      }
+      return '';
+    },
+
+    async loadPreset(presetName) {
+      const th = getTH();
+      if (typeof th.loadPreset === 'function') {
+        const ok = await th.loadPreset(presetName);
+        return ok !== false;
+      }
+      notify('当前酒馆助手版本不支持一键切换主预设', 'warning');
+      return false;
+    },
+
+    async getPrompts(presetName) {
+      const th = getTH();
+      if (typeof th.getPreset === 'function') {
+        const preset = await th.getPreset(presetName);
+        if (preset && Array.isArray(preset.prompts)) {
+          return preset.prompts.map((item) => JSON.parse(JSON.stringify(item)));
+        }
+        return [];
+      }
+      throw new Error('未检测到酒馆助手 getPreset 接口，请确认已安装最新酒馆助手');
+    },
+
+    // 只更新 prompts 数组，严禁改动 temperature / top_p 等采样参数
+    async updatePrompts(presetName, updater) {
+      const th = getTH();
+      if (typeof th.updatePresetWith === 'function') {
+        const updated = await th.updatePresetWith(
+          presetName,
+          (preset) => {
+            const cur = Array.isArray(preset?.prompts) ? preset.prompts : [];
+            const next = updater(cur.map((item) => JSON.parse(JSON.stringify(item))));
+            return { ...preset, prompts: next };
+          },
+          { render: 'debounced' }
+        );
+        return updated?.prompts || [];
+      }
+      if (typeof th.getPreset === 'function' && typeof th.setPreset === 'function') {
+        const preset = await th.getPreset(presetName);
+        const cur = Array.isArray(preset?.prompts) ? preset.prompts : [];
+        const next = updater(cur.map((item) => JSON.parse(JSON.stringify(item))));
+        await th.setPreset(presetName, { prompts: next }, { render: 'debounced' });
+        return next;
+      }
+      if (typeof th.getPreset === 'function' && typeof th.replacePreset === 'function') {
+        const preset = await th.getPreset(presetName);
+        const cur = Array.isArray(preset?.prompts) ? preset.prompts : [];
+        const next = updater(cur.map((item) => JSON.parse(JSON.stringify(item))));
+        await th.replacePreset(presetName, { ...preset, prompts: next }, { render: 'debounced' });
+        return next;
+      }
+      throw new Error('未检测到酒馆助手预设写入接口（updatePresetWith / setPreset）');
+    },
+  };
+
+  // ===== 柏宝箱（ST-BaiBai-Tools）预设分组与收藏只读兼容层 =====
+  // 绝不修改柏宝箱的数据或酒馆原生 DOM，只读识别分组与星标收藏
+  function detectBaiBaiPresetGroups(presetName, prompts) {
+    const result = {
+      detected: false,
+      sourceLabel: '',
+      groups: [], // [{ id, name, promptIds: string[] }]
+      favorites: new Set(),
+    };
+
+    const promptIdSet = new Set((prompts || []).map(getPromptId));
+    const addFavoriteIds = (arr) => {
+      if (!Array.isArray(arr)) return;
+      arr.forEach((v) => {
+        const s = typeof v === 'string' ? v : getPromptId(v);
+        if (s && promptIdSet.has(s)) result.favorites.add(s);
+      });
+    };
+
+    const extractGroupsFromNode = (node, label) => {
+      if (!node || typeof node !== 'object') return false;
+      // 1) 检查收藏字段
+      const favKeys = ['favorites', 'favoritePrompts', 'starred', 'starredPrompts', 'presetFavorites'];
+      for (const fk of favKeys) {
+        const fv = node[fk];
+        if (Array.isArray(fv)) addFavoriteIds(fv);
+        else if (fv && typeof fv === 'object' && Array.isArray(fv[presetName])) addFavoriteIds(fv[presetName]);
+      }
+
+      // 2) 检查按预设名索引的分组对象或数组
+      const groupKeys = ['presetGroups', 'promptGroups', 'groups', 'preset_groups', 'prompt_groups'];
+      for (const gk of groupKeys) {
+        const gv = node[gk];
+        if (!gv) continue;
+        const target = Array.isArray(gv)
+          ? gv
+          : gv[presetName] || gv.byPreset?.[presetName] || gv.presets?.[presetName] || null;
+        if (Array.isArray(target) && target.length > 0) {
+          const parsed = [];
+          target.forEach((g, idx) => {
+            if (!g || typeof g !== 'object') return;
+            const rawIds = g.promptIds || g.ids || g.items || g.identifiers || g.prompts || [];
+            if (!Array.isArray(rawIds)) return;
+            const validIds = rawIds.map((x) => (typeof x === 'string' ? x : getPromptId(x))).filter((id) => promptIdSet.has(id));
+            if (validIds.length > 0 || g.name || g.title) {
+              parsed.push({
+                id: String(g.id || `bb_${idx}`),
+                name: String(g.name || g.title || `分组 ${idx + 1}`),
+                promptIds: validIds,
+              });
+            }
+          });
+          if (parsed.length > 0) {
+            result.detected = true;
+            result.sourceLabel = label;
+            result.groups = parsed;
+            return true;
+          }
+        } else if (target && typeof target === 'object' && !Array.isArray(target)) {
+          // 可能是 { [promptId]: groupName } 或 { [groupName]: [promptId...] }
+          const entries = Object.entries(target);
+          if (entries.length > 0) {
+            if (entries.every(([, v]) => Array.isArray(v))) {
+              const parsed = entries
+                .map(([gName, arr], idx) => ({
+                  id: `bb_map_${idx}`,
+                  name: gName,
+                  promptIds: arr.map(String).filter((id) => promptIdSet.has(id)),
+                }))
+                .filter((g) => g.promptIds.length > 0);
+              if (parsed.length > 0) {
+                result.detected = true;
+                result.sourceLabel = label;
+                result.groups = parsed;
+                return true;
+              }
+            } else if (entries.some(([k, v]) => promptIdSet.has(k) && typeof v === 'string')) {
+              const mapByName = new Map();
+              for (const [pid, gName] of entries) {
+                if (!promptIdSet.has(pid) || typeof gName !== 'string' || !gName.trim()) continue;
+                if (!mapByName.has(gName)) mapByName.set(gName, []);
+                mapByName.get(gName).push(pid);
+              }
+              if (mapByName.size > 0) {
+                result.detected = true;
+                result.sourceLabel = label;
+                result.groups = Array.from(mapByName.entries()).map(([gName, ids], idx) => ({
+                  id: `bb_rev_${idx}`,
+                  name: gName,
+                  promptIds: ids,
+                }));
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    try {
+      // A. 从酒馆 extension_settings 只读探测柏宝箱配置
+      const ctx = getSTContext();
+      const extSettings = ctx?.extensionSettings || WIN.extension_settings || {};
+      for (const [k, v] of Object.entries(extSettings)) {
+        if (!/baibai|bai_bai|bb_tools|preset.?group/i.test(k)) continue;
+        if (extractGroupsFromNode(v, '柏宝箱配置')) break;
+        if (v && typeof v === 'object' && v.preset && extractGroupsFromNode(v.preset, '柏宝箱配置')) break;
+      }
+
+      // B. 从 localStorage 只读探测柏宝箱缓存键
+      if (!result.detected) {
+        for (let i = 0; i < WIN.localStorage.length; i++) {
+          const lk = WIN.localStorage.key(i);
+          if (!lk || lk.startsWith('nnpr_') || lk.startsWith('nnwb_')) continue;
+          if (!/baibai|bai.?bai|st.?bb|preset.?group/i.test(lk)) continue;
+          try {
+            const raw = WIN.localStorage.getItem(lk);
+            if (!raw || raw.length > 1024 * 1024) continue;
+            const parsed = JSON.parse(raw);
+            if (extractGroupsFromNode(parsed, '柏宝箱分组')) break;
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      }
+    } catch {
+      // ignore read-only probe errors
+    }
+
+    // C. 若未读到外部分组配置，但预设里本身有常见的分组分隔条（如 === xxx === / ─── xxx ─── / 【xxx】且无正文），自动按分隔条折叠分组
+    if (!result.detected && Array.isArray(prompts) && prompts.length > 0) {
+      const dividerRe = /^([=＝\-—─━★☆◆◇■□●○✦✧•·]{2,}\s*.+?\s*[=＝\-—─━★☆◆◇■□●○✦✧•·]{0,}|【[^】]{1,24}】|\[[^\]]{1,24}\]|📁\s*.+)$/;
+      const autoGroups = [];
+      let currentGrp = null;
+      let dividerCount = 0;
+
+      for (const p of prompts) {
+        const name = (p.name || '').trim();
+        const content = (p.content || '').trim();
+        const isDiv = !isProtectedPrompt(p) && !content && name && dividerRe.test(name);
+        if (isDiv) {
+          dividerCount++;
+          currentGrp = {
+            id: `div_${getPromptId(p)}`,
+            name: name.replace(/^[=＝\-—─━★☆◆◇■□●○✦✧•·\s]+|[=＝\-—─━★☆◆◇■□●○✦✧•·\s]+$/g, '') || name,
+            promptIds: [getPromptId(p)],
+          };
+          autoGroups.push(currentGrp);
+        } else if (currentGrp) {
+          currentGrp.promptIds.push(getPromptId(p));
+        }
+      }
+      if (dividerCount >= 2) {
+        result.detected = true;
+        result.sourceLabel = '预设分隔条自动分组';
+        result.groups = autoGroups;
+      }
+    }
+
+    return result;
+  }
+
+  function refreshPresetsLite() {
+    const allNames = PR.getAllNames().slice().sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    state.allNames = allNames;
+    state.loadedPresetName = PR.getLoadedName();
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // 轻量估算 Token（中文约 0.7 token/字，英文与符号约 0.27 token/字符）
+  function estimateTokens(text) {
+    const str = String(text || '');
+    if (!str) return 0;
+    let cjk = 0;
+    let other = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (
+        (code >= 0x4e00 && code <= 0x9fff) ||
+        (code >= 0x3400 && code <= 0x4dbf) ||
+        (code >= 0x3000 && code <= 0x303f) ||
+        (code >= 0xff00 && code <= 0xffef)
+      ) {
+        cjk++;
+      } else {
+        other++;
+      }
+    }
+    return Math.max(1, Math.ceil(cjk * 0.7 + other / 3.7));
+  }
+
+  function getPresetTokenStats(prompts) {
+    let enabledTokens = 0;
+    let totalTokens = 0;
+    for (const p of prompts || []) {
+      const t = estimateTokens(p.content || '');
+      totalTokens += t;
+      if (p.enabled) enabledTokens += t;
+    }
+    return { enabledTokens, totalTokens };
+  }
+
+  function isFavoritePreset(presetName) {
+    return Array.isArray(state.store.favorites) && state.store.favorites.includes(presetName);
+  }
+
+  function toggleFavoritePreset(presetName) {
+    if (!Array.isArray(state.store.favorites)) state.store.favorites = [];
+    const idx = state.store.favorites.indexOf(presetName);
+    if (idx >= 0) {
+      state.store.favorites.splice(idx, 1);
+      notify(`已取消收藏「${presetName}」`, 'info');
+    } else {
+      state.store.favorites.unshift(presetName);
+      notify(`已收藏「${presetName}」`, 'success');
+    }
+    saveStore();
+    renderModalContent(true);
+  }
+
+  function moveFavoritePreset(presetName, direction) {
+    if (!Array.isArray(state.store.favorites)) return;
+    const allSet = new Set(state.allNames);
+    state.store.favorites = state.store.favorites.filter((n) => allSet.has(n));
+    const idx = state.store.favorites.indexOf(presetName);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= state.store.favorites.length) return;
+    const [item] = state.store.favorites.splice(idx, 1);
+    state.store.favorites.splice(targetIdx, 0, item);
+    saveStore();
+    renderModalContent(true);
+  }
+
+  // ===== 当前聊天 / 角色卡上下文 & 上次聊天快照 =====
+  function getCurrentChatContextInfo() {
+    try {
+      const ctx = getSTContext();
+      if (!ctx) return { chatKey: '', charKey: '', charName: '', chatLabel: '' };
+      const rawChatId =
+        (typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : '') ||
+        ctx.chatId ||
+        '';
+      const curCharObj = ctx.characters?.[ctx.characterId] || null;
+      const charKey = curCharObj?.avatar || ctx.name2 || '';
+      const charName = ctx.name2 || curCharObj?.name || '';
+      const chatKey = rawChatId ? `${charKey || 'chat'}::${rawChatId}` : '';
+      return {
+        chatKey,
+        charKey,
+        charName: charName || '当前角色',
+        chatLabel: rawChatId ? String(rawChatId).slice(0, 28) : '',
+      };
+    } catch {
+      return { chatKey: '', charKey: '', charName: '', chatLabel: '' };
+    }
+  }
+
+  function bindCurrentStateToScope(scopeType, subId = null) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const info = getCurrentChatContextInfo();
+    const key = scopeType === 'chat' ? info.chatKey : info.charKey;
+    if (!key) {
+      notify(scopeType === 'chat' ? '未检测到当前聊天记录' : '未检测到当前角色卡', 'warning');
+      return;
+    }
+    const pData = getPresetStoreData(presetName);
+    const map = scopeType === 'chat' ? pData.chatBindings : pData.charBindings;
+
+    if (subId) {
+      const sub = pData.subPresets.find((s) => s.id === subId);
+      if (!sub) return;
+      map[key] = {
+        type: 'subpreset',
+        subId: sub.id,
+        label: sub.name,
+        updatedAt: Date.now(),
+      };
+      saveStore();
+      notify(`已将子方案「${sub.name}」绑定到${scopeType === 'chat' ? '当前聊天' : `角色「${info.charName}」`}`, 'success');
+      renderModalContent(true);
+      return;
+    }
+
+    const enabledIds = state.prompts.filter((p) => p.enabled).map(getPromptId);
+    map[key] = {
+      type: 'snapshot',
+      enabledIds,
+      label: `当前开关快照（${enabledIds.length}条）`,
+      updatedAt: Date.now(),
+    };
+    saveStore();
+    notify(`已保存当前开关状态并绑定到${scopeType === 'chat' ? '当前聊天' : `角色「${info.charName}」`}`, 'success');
+    renderModalContent(true);
+  }
+
+  function unbindScope(scopeType) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const info = getCurrentChatContextInfo();
+    const key = scopeType === 'chat' ? info.chatKey : info.charKey;
+    if (!key) return;
+    const pData = getPresetStoreData(presetName);
+    const map = scopeType === 'chat' ? pData.chatBindings : pData.charBindings;
+    delete map[key];
+    saveStore();
+    notify(`已解除${scopeType === 'chat' ? '当前聊天' : '当前角色'}绑定`, 'info');
+    renderModalContent(true);
+  }
+
+  async function applyEnabledIdsSnapshot(enabledIds, labelText = '快照') {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const pData = getPresetStoreData(presetName);
+    const lockedSet = new Set(pData.lockedIds);
+    const onSet = new Set((enabledIds || []).map(String));
+    let changed = 0;
+
+    try {
+      let finalList = [];
+      await PR.updatePrompts(presetName, (list) => {
+        const nextList = list.map((p) => {
+          const pid = getPromptId(p);
+          let nextOn = onSet.has(pid);
+          if (!nextOn && lockedSet.has(pid) && p.enabled) nextOn = true;
+          if (Boolean(p.enabled) !== nextOn) changed++;
+          return { ...p, enabled: nextOn };
+        });
+        finalList = nextList;
+        return nextList;
+      });
+
+      syncFolderMutedAfterBulkChange(pData, finalList);
+      notify(`已恢复${labelText}（变更 ${changed} 条）`, 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`恢复失败：${err.message}`, 'error');
+    }
+  }
+
+  function syncFolderMutedAfterBulkChange(pData, finalList) {
+    const enabledMap = new Map(finalList.map((p) => [getPromptId(p), Boolean(p.enabled)]));
+    let touched = false;
+    for (const f of pData.folders || []) {
+      const ids = Array.isArray(f.ids) ? f.ids.filter((id) => enabledMap.has(id)) : [];
+      if (ids.length === 0) continue;
+      const anyOn = ids.some((id) => enabledMap.get(id));
+      const nextMuted = !anyOn;
+      if (Boolean(f.muted) !== nextMuted || (f.savedStates && Object.keys(f.savedStates).length > 0)) {
+        f.muted = nextMuted;
+        f.savedStates = {};
+        touched = true;
+      }
+    }
+    if (touched) saveStore();
+  }
+
+  async function restoreScopeBinding(scopeType) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const info = getCurrentChatContextInfo();
+    const key = scopeType === 'chat' ? info.chatKey : info.charKey;
+    const pData = getPresetStoreData(presetName);
+    const binding = (scopeType === 'chat' ? pData.chatBindings : pData.charBindings)[key];
+    if (!binding) return;
+
+    if (binding.type === 'subpreset' && binding.subId) {
+      const exists = pData.subPresets.some((s) => s.id === binding.subId);
+      if (exists) {
+        await applySubPreset(binding.subId);
+        return;
+      }
+      notify('绑定的子方案已被删除', 'warning');
+      return;
+    }
+    await applyEnabledIdsSnapshot(binding.enabledIds || [], binding.label || '绑定快照');
+  }
+
+  async function captureLastChatSnapshotForLoadedPreset() {
+    try {
+      const loaded = PR.getLoadedName();
+      if (!loaded) return;
+      const info = getCurrentChatContextInfo();
+      const prompts = await PR.getPrompts(loaded);
+      const enabledIds = prompts.filter((p) => p.enabled).map(getPromptId);
+      const pData = getPresetStoreData(loaded);
+      pData.lastChatSnapshot = {
+        chatKey: info.chatKey,
+        charName: info.charName,
+        enabledIds,
+        savedAt: Date.now(),
+      };
+      saveStore();
+    } catch {
+      // ignore
+    }
+  }
+
+  function genUniquePromptId(existingPrompts, preferredId = '') {
+    const used = new Set((existingPrompts || []).map(getPromptId));
+    if (preferredId && !used.has(preferredId) && !SYSTEM_PROMPT_IDS.has(preferredId) && !PLACEHOLDER_PROMPT_IDS.has(preferredId)) {
+      return preferredId;
+    }
+    let candidate = `nnpr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    while (used.has(candidate)) {
+      candidate = `nnpr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+    return candidate;
+  }
+
+  function clonePromptForTarget(prompt, existingPrompts, nameSuffix = '', preserveIdIfFree = false) {
+    const cloned = JSON.parse(JSON.stringify(prompt));
+    const origId = getPromptId(prompt);
+    const newId = genUniquePromptId(existingPrompts, preserveIdIfFree ? origId : '');
+    cloned.id = newId;
+    if ('identifier' in cloned) cloned.identifier = newId;
+    if ('marker' in cloned) delete cloned.marker;
+    if (nameSuffix) {
+      const baseName = cloned.name || '';
+      cloned.name = baseName ? `${baseName}${nameSuffix}` : `未命名条目${nameSuffix}`;
+    }
+    return cloned;
+  }
+
+  // ===== 相对顺序锚点插入算法（找楼上邻居 → 找楼下邻居 → 末尾兜底） =====
+  function findMatchingIndexInList(list, refPrompt) {
+    const rId = getPromptId(refPrompt);
+    const rName = (refPrompt?.name || '').trim();
+    if (rId) {
+      const byId = list.findIndex((x) => getPromptId(x) === rId);
+      if (byId >= 0) return byId;
+    }
+    if (rName) {
+      const byName = list.findIndex((x) => (x.name || '').trim() === rName);
+      if (byName >= 0) return byName;
+    }
+    return -1;
+  }
+
+  function insertPromptByRelativeOrder(targetList, refList, entryToInsert, preserveIdIfFree = true) {
+    const copy = Array.isArray(targetList) ? targetList.map((x) => JSON.parse(JSON.stringify(x))) : [];
+    const srcId = getPromptId(entryToInsert);
+
+    // 保护系统与占位条目：目标中已存在时绝不重复插入
+    if (isProtectedPrompt(entryToInsert)) {
+      const existsIdx = copy.findIndex((x) => getPromptId(x) === srcId);
+      if (existsIdx >= 0) {
+        return { list: copy, placed: 'skipped_protected', index: existsIdx };
+      }
+    }
+
+    const cloned = isProtectedPrompt(entryToInsert)
+      ? JSON.parse(JSON.stringify(entryToInsert))
+      : clonePromptForTarget(entryToInsert, copy, '', preserveIdIfFree);
+
+    const refIdx = Array.isArray(refList) ? refList.findIndex((x) => getPromptId(x) === srcId) : -1;
+    if (refIdx >= 0) {
+      // 1. 优先找楼上最近邻居
+      for (let i = refIdx - 1; i >= 0; i--) {
+        const anchorIdx = findMatchingIndexInList(copy, refList[i]);
+        if (anchorIdx >= 0) {
+          copy.splice(anchorIdx + 1, 0, cloned);
+          return { list: copy, placed: 'after_prev', anchorName: refList[i].name || getPromptId(refList[i]), index: anchorIdx + 1 };
+        }
+      }
+      // 2. 楼上找不到，再找楼下最近邻居
+      for (let i = refIdx + 1; i < refList.length; i++) {
+        const anchorIdx = findMatchingIndexInList(copy, refList[i]);
+        if (anchorIdx >= 0) {
+          copy.splice(anchorIdx, 0, cloned);
+          return { list: copy, placed: 'before_next', anchorName: refList[i].name || getPromptId(refList[i]), index: anchorIdx };
+        }
+      }
+    }
+
+    // 3. 兜底放末尾
+    copy.push(cloned);
+    return { list: copy, placed: 'end', index: copy.length - 1 };
+  }
+
+  function getRoleBadgeInfo(p) {
+    if (isPlaceholderPrompt(p)) return { icon: '📌', label: '占位', cls: 'nnpr-badge-purple' };
+    if (isSystemPrompt(p)) return { icon: '🛡️', label: '系统', cls: 'nnpr-badge-blue' };
+    const role = getPromptRole(p);
+    if (role === 'user') return { icon: '👤', label: 'User', cls: 'nnpr-badge-green' };
+    if (role === 'assistant') return { icon: '🤖', label: 'AI', cls: 'nnpr-badge-purple' };
+    return { icon: '⚙️', label: 'Sys', cls: 'nnpr-badge-blue' };
+  }
+
+  function getPosBadgeText(p) {
+    const pos = getPromptPositionInfo(p);
+    if (pos.type === 'in_chat') return `@D${pos.depth}·#${pos.order}`;
+    return '相对';
+  }
+
+  function uid() {
+    return 'sp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+  }
+
+  function injectStyles() {
+    const old = DOC.getElementById(STYLE_ID);
+    if (old) old.remove();
+
+    const style = DOC.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${ROOT_ID} {
+        --nn-bg: linear-gradient(145deg, rgba(38, 46, 64, 0.44), rgba(20, 24, 36, 0.34));
+        --nn-surface: rgba(255, 255, 255, 0.09);
+        --nn-surface-hover: rgba(255, 255, 255, 0.16);
+        --nn-border: rgba(255, 255, 255, 0.22);
+        --nn-text: #f3f1eb;
+        --nn-text-muted: rgba(235, 232, 224, 0.72);
+        --nn-accent: #a6c4f0;
+        --nn-accent-soft: rgba(166, 196, 240, 0.22);
+        --nn-accent-text: #10141c;
+        --nn-green: #88d1a0;
+        --nn-green-soft: rgba(136, 209, 160, 0.22);
+        --nn-red: #f09595;
+        --nn-red-soft: rgba(240, 149, 149, 0.22);
+        --nn-blur: blur(20px) saturate(165%);
+        --nn-shadow: 0 22px 54px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.30), inset 0 -1px 0 rgba(255, 255, 255, 0.10);
+        --nn-input-bg: rgba(14, 18, 28, 0.34);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+        color: var(--nn-text);
+        font-size: 13px;
+        line-height: 1.5;
+        box-sizing: border-box;
+      }
+      #${ROOT_ID} * { box-sizing: border-box; }
+
+      #${ROOT_ID}[data-theme="dark"] {
+        --nn-bg: #1c1d21;
+        --nn-surface: #25272d;
+        --nn-surface-hover: #2e3139;
+        --nn-border: #343741;
+        --nn-text: #dcd9d0;
+        --nn-text-muted: #8f8d86;
+        --nn-accent: #8ca3c7;
+        --nn-accent-soft: rgba(140, 163, 199, 0.16);
+        --nn-accent-text: #15171b;
+        --nn-blur: none;
+        --nn-input-bg: #17181c;
+      }
+
+      #${ROOT_ID}[data-theme="light"] {
+        --nn-bg: #f6f3ec;
+        --nn-surface: #ede8dd;
+        --nn-surface-hover: #e4ded0;
+        --nn-border: #d8d0c0;
+        --nn-text: #2e2b26;
+        --nn-text-muted: #6e695f;
+        --nn-accent: #526c8f;
+        --nn-accent-soft: rgba(82, 108, 143, 0.14);
+        --nn-accent-text: #ffffff;
+        --nn-green: #3f7a53;
+        --nn-green-soft: rgba(63, 122, 83, 0.14);
+        --nn-red: #b55454;
+        --nn-red-soft: rgba(181, 84, 84, 0.13);
+        --nn-blur: none;
+        --nn-input-bg: #faf8f3;
+      }
+
+      .nnpr-backdrop {
+        position: fixed !important;
+        inset: 0 !important;
+        z-index: 99991 !important;
+        background: rgba(0, 0, 0, 0.22);
+        display: flex !important;
+        align-items: center;
+        justify-content: center;
+        padding: 12px;
+      }
+      .nnpr-modal {
+        position: relative;
+        width: min(740px, 100%);
+        height: min(86dvh, 750px);
+        max-height: 100dvh;
+        border: 1px solid var(--nn-border);
+        border-radius: 16px;
+        box-shadow: var(--nn-shadow);
+        display: flex !important;
+        flex-direction: column !important;
+        overflow: hidden !important;
+        background: transparent;
+      }
+      .nnpr-modal::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: 0;
+        background: var(--nn-bg);
+        backdrop-filter: var(--nn-blur);
+        -webkit-backdrop-filter: var(--nn-blur);
+        pointer-events: none;
+      }
+      .nnpr-header, #nnpr-tabs-wrap, .nnpr-body {
+        position: relative;
+        z-index: 1;
+      }
+
+      .nnpr-header {
+        display: flex !important;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--nn-border);
+        flex: 0 0 auto !important;
+      }
+      .nnpr-header-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+      .nnpr-title {
+        font-size: 15px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .nnpr-ver {
+        font-size: 11px;
+        color: var(--nn-text-muted);
+        font-weight: 400;
+      }
+      .nnpr-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      .nnpr-body {
+        display: block !important;
+        flex: 1 1 0% !important;
+        min-height: 0 !important;
+        height: 0 !important;
+        overflow-y: scroll !important;
+        overflow-x: hidden !important;
+        -webkit-overflow-scrolling: touch !important;
+        overscroll-behavior: contain !important;
+        touch-action: pan-y !important;
+        padding: 12px 14px calc(32px + env(safe-area-inset-bottom, 0px)) !important;
+      }
+      .nnpr-body > * { margin-bottom: 10px !important; }
+      .nnpr-body > *:last-child { margin-bottom: 0 !important; }
+
+      .nnpr-tabs {
+        display: flex !important;
+        gap: 6px;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--nn-border);
+        flex: 0 0 auto !important;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .nnpr-tab {
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--nn-text-muted);
+        font-size: 12.5px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .nnpr-tab.active {
+        background: var(--nn-accent-soft);
+        color: var(--nn-accent);
+        font-weight: 600;
+      }
+
+      .nnpr-btn {
+        appearance: none;
+        border: 1px solid var(--nn-border);
+        background: var(--nn-surface);
+        color: var(--nn-text);
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        user-select: none;
+        white-space: nowrap;
+      }
+      .nnpr-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+      .nnpr-btn-primary {
+        background: var(--nn-accent);
+        color: var(--nn-accent-text);
+        border-color: transparent;
+        font-weight: 600;
+      }
+      .nnpr-btn-danger {
+        color: var(--nn-red);
+        border-color: var(--nn-red-soft);
+        background: var(--nn-red-soft);
+      }
+      .nnpr-btn-icon { padding: 4px 7px; min-width: 26px; }
+      .nnpr-btn-sm { padding: 4px 8px; font-size: 11.5px; border-radius: 6px; }
+
+      .nnpr-input, .nnpr-select, .nnpr-textarea {
+        width: 100%;
+        background: var(--nn-input-bg);
+        color: var(--nn-text);
+        border: 1px solid var(--nn-border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 13px;
+        outline: none;
+        font-family: inherit;
+      }
+      .nnpr-input:focus, .nnpr-select:focus, .nnpr-textarea:focus {
+        border-color: var(--nn-accent);
+      }
+      .nnpr-textarea {
+        min-height: 210px;
+        resize: vertical;
+        line-height: 1.6;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", monospace;
+      }
+
+      .nnpr-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .nnpr-pill {
+        padding: 5px 11px;
+        border-radius: 999px;
+        border: 1px solid var(--nn-border);
+        background: var(--nn-surface);
+        color: var(--nn-text-muted);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .nnpr-pill.active {
+        background: var(--nn-accent-soft);
+        color: var(--nn-accent);
+        border-color: var(--nn-accent);
+        font-weight: 600;
+      }
+
+      .nnpr-section {
+        display: block;
+        border: 1px solid var(--nn-border);
+        border-radius: 12px;
+        background: var(--nn-surface);
+        overflow: hidden;
+      }
+      .nnpr-section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 13px;
+        user-select: none;
+        gap: 8px;
+      }
+      .nnpr-section-list {
+        display: block;
+        border-top: 1px solid var(--nn-border);
+      }
+      .nnpr-row-wrap {
+        display: block;
+        border-bottom: 1px solid var(--nn-border);
+      }
+      .nnpr-row-wrap:last-child { border-bottom: none; }
+      .nnpr-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px;
+      }
+      .nnpr-row-main {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
+      .nnpr-item-name {
+        font-weight: 500;
+        cursor: pointer;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .nnpr-mask-blur {
+        display: inline-block;
+        filter: blur(5px);
+        -webkit-filter: blur(5px);
+        user-select: none;
+        -webkit-user-select: none;
+        transition: filter 0.15s ease;
+      }
+      .nnpr-eye-btn {
+        border: none;
+        background: transparent;
+        color: var(--nn-text-muted);
+        cursor: pointer;
+        padding: 2px 4px;
+        font-size: 13px;
+        line-height: 1;
+        border-radius: 6px;
+        flex-shrink: 0;
+        opacity: 0.78;
+      }
+      .nnpr-eye-btn:hover { opacity: 1; background: var(--nn-surface-hover); }
+      .nnpr-row-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+
+      .nnpr-inline-drawer, .nnpr-entry-settings {
+        padding: 10px 12px 12px;
+        background: var(--nn-input-bg);
+        border-top: 1px dashed var(--nn-border);
+      }
+      .nnpr-entry-settings > * { margin-bottom: 8px; }
+      .nnpr-entry-settings > *:last-child { margin-bottom: 0; }
+      .nnpr-settings-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      .nnpr-settings-grid .nnpr-select,
+      .nnpr-settings-grid .nnpr-input {
+        width: auto;
+        padding: 5px 8px;
+        font-size: 12px;
+      }
+      .nnpr-rec-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        font-size: 12px;
+      }
+
+      .nnpr-copy-targets {
+        max-height: 170px;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        border: 1px solid var(--nn-border);
+        border-radius: 8px;
+        background: var(--nn-surface);
+      }
+      .nnpr-copy-target-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--nn-border);
+        cursor: pointer;
+        font-size: 12.5px;
+      }
+      .nnpr-copy-target-item:last-child { border-bottom: none; }
+      .nnpr-copy-target-item.selected {
+        background: var(--nn-accent-soft);
+        color: var(--nn-accent);
+        font-weight: 600;
+      }
+
+      .nnpr-badge {
+        font-size: 11px;
+        padding: 2px 6px;
+        border-radius: 6px;
+        background: var(--nn-accent-soft);
+        color: var(--nn-accent);
+        white-space: nowrap;
+        flex-shrink: 0;
+        max-width: 170px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .nnpr-badge-clickable { cursor: pointer; }
+      .nnpr-badge-blue { background: rgba(110, 155, 220, 0.22); color: #8ab4f8; }
+      .nnpr-badge-green { background: var(--nn-green-soft); color: var(--nn-green); }
+      .nnpr-badge-purple { background: rgba(175, 140, 220, 0.22); color: #c4a7e7; }
+      .nnpr-badge-red { background: var(--nn-red-soft); color: var(--nn-red); }
+      .nnpr-badge-muted { background: rgba(128, 128, 128, 0.16); color: var(--nn-text-muted); }
+
+      .nnpr-folder-head {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 10px 12px;
+      }
+      .nnpr-folder-top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .nnpr-folder-title {
+        font-weight: 600;
+        font-size: 13.5px;
+        cursor: pointer;
+        flex: 1;
+        min-width: 0;
+        word-break: break-word;
+        line-height: 1.4;
+      }
+      .nnpr-folder-bottom {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-left: 42px;
+      }
+      .nnpr-folder-meta {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
+      }
+
+      .nnpr-switch {
+        position: relative;
+        width: 34px;
+        height: 19px;
+        border-radius: 999px;
+        background: rgba(128, 128, 128, 0.34);
+        border: 1px solid var(--nn-border);
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .nnpr-switch::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 0.15s;
+      }
+      .nnpr-switch.on {
+        background: var(--nn-green);
+        border-color: transparent;
+      }
+      .nnpr-switch.on::after {
+        transform: translateX(15px);
+      }
+
+      .nnpr-tri-group {
+        display: inline-flex;
+        border: 1px solid var(--nn-border);
+        border-radius: 7px;
+        overflow: hidden;
+      }
+      .nnpr-tri-btn {
+        border: none;
+        background: transparent;
+        color: var(--nn-text-muted);
+        padding: 4px 9px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .nnpr-tri-btn.active-on { background: var(--nn-green-soft); color: var(--nn-green); font-weight: 600; }
+      .nnpr-tri-btn.active-off { background: var(--nn-red-soft); color: var(--nn-red); font-weight: 600; }
+      .nnpr-tri-btn.active-keep { background: var(--nn-accent-soft); color: var(--nn-accent); font-weight: 600; }
+
+      .nnpr-charbar {
+        display: flex;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        gap: 6px;
+        padding: 8px;
+        background: var(--nn-input-bg);
+        border: 1px solid var(--nn-border);
+        border-radius: 10px;
+      }
+      .nnpr-charbar::-webkit-scrollbar { display: none; }
+      .nnpr-char-btn {
+        flex-shrink: 0;
+        border: 1px solid var(--nn-border);
+        background: var(--nn-surface);
+        color: var(--nn-text);
+        border-radius: 6px;
+        padding: 5px 10px;
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        cursor: pointer;
+      }
+
+      .nnpr-card {
+        display: block;
+        background: var(--nn-surface);
+        border: 1px solid var(--nn-border);
+        border-radius: 12px;
+        padding: 12px;
+      }
+      .nnpr-card > * { margin-bottom: 10px; }
+      .nnpr-card > *:last-child { margin-bottom: 0; }
+      .nnpr-batch-sticky {
+        position: sticky;
+        top: 0;
+        z-index: 6;
+        background: var(--nn-surface);
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
+      }
+      #${ROOT_ID}[data-theme="glass-dark"] .nnpr-batch-sticky {
+        background: rgba(22, 27, 40, 0.92);
+        backdrop-filter: blur(18px) saturate(160%);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        border-color: rgba(255, 255, 255, 0.26);
+      }
+      .nnpr-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .nnpr-muted { color: var(--nn-text-muted); font-size: 12px; }
+      .nnpr-empty { text-align: center; padding: 20px 12px; color: var(--nn-text-muted); font-size: 12.5px; }
+
+      #${ROOT_ID}[data-theme="glass-dark"] .nnpr-title,
+      #${ROOT_ID}[data-theme="glass-dark"] .nnpr-section-head,
+      #${ROOT_ID}[data-theme="glass-dark"] .nnpr-item-name {
+        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+      }
+
+      .nnpr-diff-pane {
+        background: var(--nn-input-bg);
+        border: 1px solid var(--nn-border);
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 200px;
+        overflow-y: auto;
+        line-height: 1.55;
+      }
+      .nnpr-diff-line {
+        display: block;
+        padding: 1px 6px;
+        border-radius: 4px;
+        margin-bottom: 2px;
+      }
+      .nnpr-diff-add { background: rgba(120, 210, 150, 0.22); color: #b7f5ca; }
+      .nnpr-diff-del { background: rgba(240, 120, 120, 0.24); color: #ffc2c2; }
+      #${ROOT_ID}[data-theme="light"] .nnpr-diff-add { background: rgba(56, 148, 86, 0.16); color: #1f5c34; }
+      #${ROOT_ID}[data-theme="light"] .nnpr-diff-del { background: rgba(196, 68, 68, 0.15); color: #8a2424; }
+      .nnpr-diff-eq { color: var(--nn-text-muted); }
+      .nnpr-range { width: 100%; accent-color: var(--nn-accent); }
+
+      #${FLOAT_BTN_ID} {
+        position: fixed !important;
+        z-index: 99981 !important;
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.28);
+        background: rgba(34, 42, 60, 0.56);
+        backdrop-filter: blur(12px) saturate(150%);
+        -webkit-backdrop-filter: blur(12px) saturate(150%);
+        color: #f3f1eb;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: grab;
+        font-size: 18px;
+        user-select: none;
+        touch-action: none !important;
+        opacity: 1;
+        transition: opacity 0.3s ease, transform 0.28s ease;
+      }
+      #${FLOAT_BTN_ID}.nnpr-float-snap {
+        transition: left 0.22s ease, right 0.22s ease, top 0.22s ease, opacity 0.3s ease, transform 0.28s ease !important;
+      }
+      #${FLOAT_BTN_ID}.nnpr-float-idle-left {
+        opacity: var(--nn-float-idle-op, 0.30) !important;
+        transform: translateX(-14px) !important;
+      }
+      #${FLOAT_BTN_ID}.nnpr-float-idle-right {
+        opacity: var(--nn-float-idle-op, 0.30) !important;
+        transform: translateX(14px) !important;
+      }
+      .nnpr-preset-preview {
+        padding: 8px 12px 10px;
+        background: var(--nn-input-bg);
+        border-top: 1px dashed var(--nn-border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+
+      @media (max-width: 767px) {
+        .nnpr-backdrop { padding: 0 !important; }
+        .nnpr-modal {
+          width: 100% !important;
+          height: 100dvh !important;
+          border-radius: 0 !important;
+          border: none !important;
+        }
+        .nnpr-header {
+          padding-top: calc(10px + env(safe-area-inset-top, 0px)) !important;
+        }
+        .nnpr-row { flex-wrap: wrap; }
+        .nnpr-row-actions { width: 100%; justify-content: flex-end; }
+      }
+    `;
+    DOC.head.appendChild(style);
+  }
+
+  // ===== 三大入口挂载（魔法棒 + 拓展界面 + 悬浮球） =====
+  function mountEntryButtons() {
+    // 1. 魔法棒菜单入口
+    const oldWand = DOC.getElementById(WAND_BTN_ID);
+    if (oldWand) oldWand.remove();
+    if (state.store.buttons.wand) {
+      const menu = DOC.getElementById('extensionsMenu');
+      if (menu) {
+        const item = DOC.createElement('div');
+        item.id = WAND_BTN_ID;
+        item.className = 'list-group-item flex-container flexGap5 interactable';
+        item.innerHTML = `<i class="fa-solid fa-sliders"></i><span>${APP_NAME}</span>`;
+        item.addEventListener('click', () => openModal('home'));
+        menu.appendChild(item);
+      }
+    }
+
+    // 2. 拓展界面折叠栏入口
+    const oldExt = DOC.getElementById(EXT_PANEL_ID);
+    if (oldExt) oldExt.remove();
+    if (state.store.buttons.extension) {
+      const extContainer = DOC.getElementById('extensions_settings2') || DOC.getElementById('extensions_settings');
+      if (extContainer) {
+        const wrap = DOC.createElement('div');
+        wrap.id = EXT_PANEL_ID;
+        wrap.style.cssText = 'margin: 6px 0; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; overflow: hidden;';
+        wrap.innerHTML = `
+          <div id="nnpr-ext-bar" style="display:flex; align-items:center; justify-content:space-between; padding: 8px 10px; cursor:pointer; background: rgba(255,255,255,0.05);">
+            <span style="font-weight:600;">🧵 ${APP_NAME} (v${VERSION})</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <button type="button" class="menu_button" id="nnpr-ext-quick-open" style="width:auto; padding:3px 10px; margin:0;">打开</button>
+              <span id="nnpr-ext-arrow" style="font-size:12px; opacity:0.75;">▾</span>
+            </div>
+          </div>
+          <div id="nnpr-ext-body" style="padding: 8px 10px; display: none; border-top: 1px solid rgba(255,255,255,0.1);">
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="menu_button" id="nnpr-ext-open-btn" style="width:auto;">打开预设管理</button>
+              <button type="button" class="menu_button" id="nnpr-ext-cross-btn" style="width:auto;">跨预设缝合对比</button>
+              <button type="button" class="menu_button" id="nnpr-ext-setting-btn" style="width:auto;">入口与主题设置</button>
+            </div>
+          </div>
+        `;
+        const bar = wrap.querySelector('#nnpr-ext-bar');
+        const body = wrap.querySelector('#nnpr-ext-body');
+        const arrow = wrap.querySelector('#nnpr-ext-arrow');
+        bar.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const isHidden = body.style.display === 'none';
+          body.style.display = isHidden ? 'block' : 'none';
+          arrow.textContent = isHidden ? '▴' : '▾';
+        });
+        wrap.querySelector('#nnpr-ext-quick-open').addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openModal('home');
+        });
+        wrap.querySelector('#nnpr-ext-open-btn').addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openModal('home');
+        });
+        wrap.querySelector('#nnpr-ext-cross-btn').addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openModal('cross');
+        });
+        wrap.querySelector('#nnpr-ext-setting-btn').addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openModal('settings');
+        });
+        extContainer.appendChild(wrap);
+      }
+    }
+
+    // 3. 屏幕悬浮球入口
+    const oldFloat = DOC.getElementById(FLOAT_BTN_ID);
+    if (oldFloat) oldFloat.remove();
+    if (state.store.buttons.floating) {
+      const btn = DOC.createElement('button');
+      btn.id = FLOAT_BTN_ID;
+      btn.type = 'button';
+      btn.title = `点击打开${APP_NAME}（可拖动并自动贴边半隐身）`;
+      btn.textContent = state.store.floatingIcon || '🧵';
+      applyFloatingPosition(btn);
+      bindFloatingDrag(btn);
+      DOC.body.appendChild(btn);
+    }
+  }
+
+  let floatIdleTimer = null;
+
+  function scheduleFloatingIdle(btn) {
+    clearTimeout(floatIdleTimer);
+    floatIdleTimer = setTimeout(() => {
+      if (!btn || !btn.isConnected) return;
+      const isLeft = state.store.floatingPos.left != null;
+      btn.classList.remove('nnpr-float-idle-left', 'nnpr-float-idle-right');
+      btn.classList.add(isLeft ? 'nnpr-float-idle-left' : 'nnpr-float-idle-right');
+    }, 2200);
+  }
+
+  function wakeFloatingButton(btn) {
+    clearTimeout(floatIdleTimer);
+    if (!btn) return;
+    btn.classList.remove('nnpr-float-idle-left', 'nnpr-float-idle-right');
+  }
+
+  function bindFloatingDrag(btn) {
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    scheduleFloatingIdle(btn);
+    btn.addEventListener('pointerenter', () => wakeFloatingButton(btn));
+    btn.addEventListener('pointerleave', () => {
+      if (!dragging) scheduleFloatingIdle(btn);
+    });
+
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      wakeFloatingButton(btn);
+      dragging = true;
+      moved = false;
+      const rect = btn.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = rect.left;
+      origTop = rect.top;
+      btn.classList.remove('nnpr-float-snap');
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    });
+
+    btn.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 6) moved = true;
+      if (!moved) return;
+      e.preventDefault();
+      const vw = WIN.innerWidth || DOC.documentElement.clientWidth || 360;
+      const vh = WIN.innerHeight || DOC.documentElement.clientHeight || 640;
+      const nextLeft = Math.max(6, Math.min(vw - 50, origLeft + dx));
+      const nextTop = Math.max(8, Math.min(vh - 52, origTop + dy));
+      btn.style.left = `${nextLeft}px`;
+      btn.style.right = 'auto';
+      btn.style.top = `${nextTop}px`;
+      btn.style.bottom = 'auto';
+    });
+
+    const finishDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try {
+        btn.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      if (!moved) {
+        openModal('home');
+        scheduleFloatingIdle(btn);
+        return;
+      }
+      const rect = btn.getBoundingClientRect();
+      const vw = WIN.innerWidth || DOC.documentElement.clientWidth || 360;
+      const vh = WIN.innerHeight || DOC.documentElement.clientHeight || 640;
+      const centerX = rect.left + rect.width / 2;
+      const snapLeft = centerX < vw / 2;
+      const clampedTop = Math.max(12, Math.min(vh - 56, Math.round(rect.top)));
+
+      state.store.floatingPos = {
+        top: clampedTop,
+        bottom: null,
+        left: snapLeft ? 6 : null,
+        right: snapLeft ? null : 6,
+      };
+      saveStore();
+      btn.classList.add('nnpr-float-snap');
+      applyFloatingPosition(btn);
+      setTimeout(() => {
+        btn.classList.remove('nnpr-float-snap');
+        scheduleFloatingIdle(btn);
+      }, 260);
+    };
+
+    btn.addEventListener('pointerup', finishDrag);
+    btn.addEventListener('pointercancel', finishDrag);
+  }
+
+  function applyFloatingPosition(btn) {
+    const pos = state.store.floatingPos;
+    const sz = Math.max(34, Math.min(60, Number(state.store.floatingSize || 44)));
+    const idleOp = Math.max(10, Math.min(85, Number(state.store.floatingIdleOpacity ?? 30))) / 100;
+    const vh = WIN.innerHeight || DOC.documentElement.clientHeight || 640;
+    const topVal = pos.top != null ? Math.max(8, Math.min(vh - sz - 8, pos.top)) : null;
+    btn.textContent = state.store.floatingIcon || '🧵';
+    btn.style.width = `${sz}px`;
+    btn.style.height = `${sz}px`;
+    btn.style.fontSize = `${Math.round(sz * 0.42)}px`;
+    btn.style.setProperty('--nn-float-idle-op', idleOp.toFixed(2));
+    btn.style.top = topVal != null ? `${topVal}px` : 'auto';
+    btn.style.bottom = pos.bottom != null ? `${pos.bottom}px` : 'auto';
+    btn.style.left = pos.left != null ? `${pos.left}px` : 'auto';
+    btn.style.right = pos.right != null ? `${pos.right}px` : 'auto';
+  }
+
+  function updateFloatingButton() {
+    const btn = DOC.getElementById(FLOAT_BTN_ID);
+    if (btn) applyFloatingPosition(btn);
+  }
+
+  function openModal(targetView = 'home') {
+    state.isOpen = true;
+    state.view = targetView;
+    state.editingSubPreset = null;
+    state.copyPanelId = null;
+    state.allPresetsLimit = PAGE_SIZE;
+    refreshPresetsLite();
+    if (targetView === 'cross') initCrossViewDefaults();
+    ensureModalShell();
+    renderModalContent(false);
+  }
+
+  function hasUnsavedEdits() {
+    if (state.view !== 'preset') return false;
+    if (state.creatingPrompt && ((state.creatingPrompt.name || '').trim() || (state.creatingPrompt.content || '').trim())) {
+      return true;
+    }
+    if (state.presetTab === 'replace' && state.replaceSubTab === 'single' && state.selectedPromptId) {
+      const orig = state.prompts.find((p) => getPromptId(p) === state.selectedPromptId);
+      if (orig && (state.singleDraftName !== (orig.name || '') || state.singleDraftContent !== (orig.content || ''))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function closeModal(fromBackdrop = false) {
+    if (fromBackdrop && hasUnsavedEdits()) {
+      if (!WIN.confirm('当前有尚未保存的正文修改，确定关闭面板吗？（草稿会暂时保留，重新打开还在）')) {
+        return;
+      }
+    }
+    state.isOpen = false;
+    state.revealedSubIds.clear();
+    const root = DOC.getElementById(ROOT_ID);
+    if (root) root.remove();
+  }
+
+  async function openPreset(presetName) {
+    state.currentPreset = presetName;
+    state.view = 'preset';
+    state.presetTab = 'subpresets';
+    state.editingSubPreset = null;
+    state.copyPanelId = null;
+    state.copyTargetPresets.clear();
+    state.batchPreview = null;
+    state.expandedSettingsIds.clear();
+    state.expandedPreviewIds.clear();
+    state.inlinePreviewDrafts = {};
+    state.promptsScrollTop = 0;
+    state.singleFindOpen = false;
+    state.loading = true;
+    renderModalContent(false);
+    try {
+      state.prompts = await PR.getPrompts(presetName);
+      if (state.prompts.length > 0) {
+        const first = state.prompts.find((p) => !isPlaceholderPrompt(p)) || state.prompts[0];
+        const fid = getPromptId(first);
+        state.selectedPromptId = fid;
+        const dKey = `${presetName}:${fid}`;
+        const savedDraft = state.unsavedDrafts[dKey];
+        state.singleDraftName = savedDraft ? savedDraft.name : first.name || '';
+        state.singleDraftContent = savedDraft ? savedDraft.content : first.content || '';
+      } else {
+        state.selectedPromptId = null;
+        state.singleDraftName = '';
+        state.singleDraftContent = '';
+      }
+    } catch (err) {
+      notify(`读取预设失败：${err.message}`, 'error');
+      state.prompts = [];
+    } finally {
+      state.loading = false;
+      renderModalContent(false);
+    }
+  }
+
+  async function refreshCurrentPreset(preserveScroll = true) {
+    if (!state.currentPreset) return;
+    try {
+      state.prompts = await PR.getPrompts(state.currentPreset);
+      const selected = state.prompts.find((p) => getPromptId(p) === state.selectedPromptId);
+      if (selected) {
+        state.singleDraftName = selected.name || '';
+        state.singleDraftContent = selected.content || '';
+      }
+    } catch (err) {
+      notify(`刷新失败：${err.message}`, 'error');
+    }
+    renderModalContent(preserveScroll);
+  }
+
+  function queuePromptPatch(promptId, patch) {
+    const prev = pendingPromptPatches[promptId] || {};
+    pendingPromptPatches[promptId] = {
+      role: patch.role !== undefined ? patch.role : prev.role,
+      position: patch.position ? { ...(prev.position || {}), ...patch.position } : prev.position,
+    };
+    clearTimeout(inlineSaveTimer);
+    inlineSaveTimer = setTimeout(flushPromptPatches, 450);
+  }
+
+  async function flushPromptPatches() {
+    const presetName = state.currentPreset;
+    const patches = pendingPromptPatches;
+    pendingPromptPatches = {};
+    if (!presetName || Object.keys(patches).length === 0) return;
+
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) => {
+          const pid = getPromptId(p);
+          const patch = patches[pid];
+          if (!patch) return p;
+          const next = { ...p };
+          if (patch.role) next.role = patch.role;
+          if (patch.position) applyPromptPosition(next, patch.position);
+          return next;
+        })
+      );
+    } catch (err) {
+      notify(`保存条目设置失败：${err.message}`, 'error');
+    }
+  }
+
+  function cyclePromptRole(promptId) {
+    const p = state.prompts.find((item) => getPromptId(item) === promptId);
+    if (!p || isPlaceholderPrompt(p)) return;
+    const order = ['system', 'user', 'assistant'];
+    const nextRole = order[(order.indexOf(getPromptRole(p)) + 1) % order.length];
+    p.role = nextRole;
+    queuePromptPatch(promptId, { role: nextRole });
+    const info = getRoleBadgeInfo(p);
+    notify(`角色已切为 ${info.icon} ${info.label}`, 'success');
+    renderModalContent(true);
+  }
+
+  async function switchLoadedPreset(presetName) {
+    const ok = await PR.loadPreset(presetName);
+    if (ok) {
+      refreshPresetsLite();
+      notify(`已切换当前酒馆预设为「${presetName}」`, 'success');
+      renderModalContent(true);
+    }
+  }
+
+  async function togglePromptEnabled(promptId) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const local = state.prompts.find((p) => getPromptId(p) === promptId);
+    const nextEnabled = local ? !local.enabled : true;
+
+    const pData = getPresetStoreData(presetName);
+    const parentFolder = pData.folders.find((f) => Array.isArray(f.ids) && f.ids.includes(promptId));
+    const exclusiveOthers =
+      nextEnabled && parentFolder && parentFolder.exclusive
+        ? new Set(parentFolder.ids.filter((id) => id !== promptId))
+        : null;
+
+    if (local) local.enabled = nextEnabled;
+    if (exclusiveOthers) {
+      state.prompts.forEach((item) => {
+        if (exclusiveOthers.has(getPromptId(item))) item.enabled = false;
+      });
+    }
+    if (nextEnabled && parentFolder && parentFolder.muted) {
+      parentFolder.muted = false;
+      parentFolder.savedStates = {};
+      saveStore();
+    }
+    renderModalContent(true);
+
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) => {
+          const pid = getPromptId(p);
+          if (pid === promptId) return { ...p, enabled: nextEnabled };
+          if (exclusiveOthers && exclusiveOthers.has(pid)) return { ...p, enabled: false };
+          return p;
+        })
+      );
+    } catch (err) {
+      notify(`切换失败：${err.message}`, 'error');
+      await refreshCurrentPreset(true);
+    }
+  }
+
+  function togglePromptLock(promptId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const idx = pData.lockedIds.indexOf(promptId);
+    if (idx >= 0) {
+      pData.lockedIds.splice(idx, 1);
+      notify('已取消常驻锁定', 'info');
+    } else {
+      pData.lockedIds.push(promptId);
+      notify('已常驻锁定（切子方案不会被关）', 'success');
+    }
+    saveStore();
+    renderModalContent(true);
+  }
+
+  async function movePrompt(promptId, direction) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const idx = state.prompts.findIndex((p) => getPromptId(p) === promptId);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= state.prompts.length) return;
+
+    try {
+      await PR.updatePrompts(presetName, (list) => {
+        const curIdx = list.findIndex((p) => getPromptId(p) === promptId);
+        const dstIdx = curIdx + direction;
+        if (curIdx < 0 || dstIdx < 0 || dstIdx >= list.length) return list;
+        const copy = list.slice();
+        const [item] = copy.splice(curIdx, 1);
+        copy.splice(dstIdx, 0, item);
+        return copy;
+      });
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`移动失败：${err.message}`, 'error');
+    }
+  }
+
+  async function movePromptToEdge(promptId, edge) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const idx = state.prompts.findIndex((p) => getPromptId(p) === promptId);
+    if (idx < 0) return;
+    if (edge === 'top' && idx === 0) return;
+    if (edge === 'bottom' && idx === state.prompts.length - 1) return;
+
+    try {
+      await PR.updatePrompts(presetName, (list) => {
+        const curIdx = list.findIndex((p) => getPromptId(p) === promptId);
+        if (curIdx < 0) return list;
+        const copy = list.slice();
+        const [target] = copy.splice(curIdx, 1);
+        if (edge === 'top') copy.unshift(target);
+        else copy.push(target);
+        return copy;
+      });
+      notify(edge === 'top' ? '已一键置顶' : '已一键置底', 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`操作失败：${err.message}`, 'error');
+    }
+  }
+
+  async function duplicatePromptBelow(promptId) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const src = state.prompts.find((p) => getPromptId(p) === promptId);
+    if (src && isProtectedPrompt(src)) {
+      notify('系统/占位条目不能重复复制', 'warning');
+      return;
+    }
+    try {
+      await PR.updatePrompts(presetName, (list) => {
+        const idx = list.findIndex((p) => getPromptId(p) === promptId);
+        if (idx < 0) return list;
+        const copy = list.slice();
+        const cloned = clonePromptForTarget(copy[idx], copy, ' (副本)', false);
+        copy.splice(idx + 1, 0, cloned);
+        return copy;
+      });
+      state.copyPanelId = null;
+      notify('已复制到该条目下方', 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`复制失败：${err.message}`, 'error');
+    }
+  }
+
+  async function copyPromptToTargetPresets(promptId) {
+    const prompt = state.prompts.find((p) => getPromptId(p) === promptId);
+    const targets = Array.from(state.copyTargetPresets);
+    if (!prompt || targets.length === 0) {
+      notify('请先勾选至少一个目标预设', 'warning');
+      return;
+    }
+    if (isProtectedPrompt(prompt)) {
+      notify('系统/占位条目请使用「跨预设缝合对比」覆盖内容，不可重复添加', 'warning');
+      return;
+    }
+
+    let okCount = 0;
+    for (const targetPreset of targets) {
+      try {
+        await PR.updatePrompts(targetPreset, (list) => {
+          if (targetPreset === state.currentPreset) {
+            const copy = list.slice();
+            copy.push(clonePromptForTarget(prompt, copy, ' (副本)', false));
+            return copy;
+          }
+          const res = insertPromptByRelativeOrder(list, state.prompts, prompt, true);
+          return res.list;
+        });
+        okCount++;
+      } catch (err) {
+        console.error(`[NNPR] 复制到 ${targetPreset} 失败:`, err);
+      }
+    }
+
+    state.copyPanelId = null;
+    state.copyTargetPresets.clear();
+    state.copyTargetSearch = '';
+    notify(`已按相对顺序复制到 ${okCount} 个预设`, 'success');
+    await refreshCurrentPreset(true);
+  }
+
+  async function copyTextToClipboard(text) {
+    const str = String(text ?? '');
+    try {
+      const clip = WIN.navigator?.clipboard || navigator?.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        await clip.writeText(str);
+        return true;
+      }
+    } catch {
+      // fallback
+    }
+    try {
+      const ta = DOC.createElement('textarea');
+      ta.value = str;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      DOC.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      const ok = DOC.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyPromptAsPlainText(promptId, mode = 'full') {
+    const p = state.prompts.find((item) => getPromptId(item) === promptId);
+    if (!p) return;
+    const title = (p.name || '').trim();
+    const content = p.content || '';
+    const text =
+      mode === 'content'
+        ? content
+        : title && content
+        ? `【${title}】\n${content}`
+        : title
+        ? `【${title}】`
+        : content;
+    if (!text) {
+      notify('该条目没有可复制的文本内容', 'warning');
+      return;
+    }
+    const ok = await copyTextToClipboard(text);
+    notify(
+      ok ? (mode === 'content' ? '已复制条目正文到剪贴板' : '已复制标题与正文到剪贴板') : '复制失败，请检查浏览器剪贴板权限',
+      ok ? 'success' : 'error'
+    );
+  }
+
+  function startNewPrompt() {
+    state.copyPanelId = null;
+    state.creatingPrompt = {
+      name: '',
+      role: 'system',
+      posType: 'relative',
+      depth: 4,
+      order: 100,
+      content: '',
+      insertAt: 'bottom',
+      folderId: '',
+    };
+    renderModalContent(false);
+  }
+
+  function applyNewPromptTemplate(tpl) {
+    if (!state.creatingPrompt) return;
+    if (tpl === 'blank') {
+      state.creatingPrompt.role = 'system';
+      state.creatingPrompt.posType = 'relative';
+      state.creatingPrompt.content = '';
+    } else if (tpl === 'style') {
+      state.creatingPrompt.role = 'system';
+      state.creatingPrompt.posType = 'relative';
+      state.creatingPrompt.content = '<writing_style>\n- 文风要求：\n- 节奏与细节：\n</writing_style>';
+    } else if (tpl === 'depth') {
+      state.creatingPrompt.role = 'system';
+      state.creatingPrompt.posType = 'in_chat';
+      state.creatingPrompt.depth = 1;
+      state.creatingPrompt.order = 100;
+      if (!state.creatingPrompt.content) {
+        state.creatingPrompt.content = '[System Note: ]';
+      }
+    }
+    renderModalContent(true);
+  }
+
+  async function submitNewPrompt() {
+    const presetName = state.currentPreset;
+    const draft = state.creatingPrompt;
+    if (!presetName || !draft) return;
+
+    const cleanName = (draft.name || '').trim();
+    if (!cleanName && !(draft.content || '').trim()) {
+      notify('请至少填写条目标题或正文内容', 'warning');
+      return;
+    }
+
+    let createdId = '';
+    try {
+      await PR.updatePrompts(presetName, (list) => {
+        const copy = list.slice();
+        createdId = genUniquePromptId(copy);
+        const depthNum = Number.isFinite(parseInt(draft.depth, 10)) ? parseInt(draft.depth, 10) : 4;
+        const orderNum = Number.isFinite(parseInt(draft.order, 10)) ? parseInt(draft.order, 10) : 100;
+        const newPrompt = {
+          id: createdId,
+          name: cleanName || '新提示词条目',
+          enabled: true,
+          role: draft.role || 'system',
+          position:
+            draft.posType === 'in_chat'
+              ? { type: 'in_chat', depth: depthNum, order: orderNum }
+              : { type: 'relative' },
+          content: draft.content || '',
+        };
+        if (draft.insertAt === 'top') copy.unshift(newPrompt);
+        else copy.push(newPrompt);
+        return copy;
+      });
+      if (draft.folderId && createdId) {
+        const pData = getPresetStoreData(presetName);
+        const folder = pData.folders.find((f) => f.id === draft.folderId);
+        if (folder && Array.isArray(folder.ids) && !folder.ids.includes(createdId)) {
+          folder.ids.push(createdId);
+          saveStore();
+        }
+      }
+      state.creatingPrompt = null;
+      notify(`已新建条目「${cleanName || '新提示词条目'}」`, 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`新建条目失败：${err.message}`, 'error');
+    }
+  }
+
+  async function deleteSinglePrompt(promptId) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const target = state.prompts.find((p) => getPromptId(p) === promptId);
+    if (!target) return;
+    if (isProtectedPrompt(target)) {
+      notify('系统/占位条目受保护不可删除，如需停用请关闭左侧开关', 'warning');
+      return;
+    }
+    const label = target.name || promptId;
+    if (!WIN.confirm(`确定要永久删除条目「${label}」吗？删除后无法恢复。`)) return;
+
+    try {
+      await PR.updatePrompts(presetName, (list) => list.filter((p) => getPromptId(p) !== promptId));
+      const pData = getPresetStoreData(presetName);
+      pData.lockedIds = pData.lockedIds.filter((id) => id !== promptId);
+      pData.subPresets.forEach((sp) => {
+        if (sp.rules && promptId in sp.rules) delete sp.rules[promptId];
+      });
+      pData.folders.forEach((f) => {
+        if (Array.isArray(f.ids)) f.ids = f.ids.filter((id) => id !== promptId);
+        if (f.savedStates && promptId in f.savedStates) delete f.savedStates[promptId];
+      });
+      saveStore();
+      state.expandedSettingsIds.delete(promptId);
+      if (state.copyPanelId === promptId) state.copyPanelId = null;
+      state.batchSelectedIds.delete(promptId);
+      notify(`已删除条目「${label}」`, 'info');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`删除失败：${err.message}`, 'error');
+    }
+  }
+
+  async function batchModifyPrompts(mode) {
+    const presetName = state.currentPreset;
+    const ids = new Set(state.batchSelectedIds);
+    if (!presetName || ids.size === 0) {
+      notify('请先勾选至少一条提示词', 'warning');
+      return;
+    }
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) => {
+          const pid = getPromptId(p);
+          if (!ids.has(pid)) return p;
+          if (mode === 'on') return { ...p, enabled: true };
+          if (mode === 'off') return { ...p, enabled: false };
+          if ((mode === 'system' || mode === 'user' || mode === 'assistant') && !isPlaceholderPrompt(p)) {
+            return { ...p, role: mode };
+          }
+          return p;
+        })
+      );
+      const msgMap = {
+        on: `已批量开启 ${ids.size} 条`,
+        off: `已批量关闭 ${ids.size} 条`,
+        system: `已将选中条切为 System`,
+        user: `已将选中条切为 User`,
+        assistant: `已将选中条切为 AI`,
+      };
+      notify(msgMap[mode] || '批量操作完成', 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`批量操作失败：${err.message}`, 'error');
+    }
+  }
+
+  async function batchDeletePrompts() {
+    const presetName = state.currentPreset;
+    const deletableIds = new Set();
+    let skippedProtected = 0;
+    state.prompts.forEach((p) => {
+      const pid = getPromptId(p);
+      if (!state.batchSelectedIds.has(pid)) return;
+      if (isProtectedPrompt(p)) skippedProtected++;
+      else deletableIds.add(pid);
+    });
+    if (deletableIds.size === 0) {
+      notify(skippedProtected > 0 ? '选中的全是受保护的系统/占位条目，不可删除' : '请先勾选条目', 'warning');
+      return;
+    }
+    const tip = skippedProtected > 0 ? `（已自动跳过 ${skippedProtected} 条系统/占位条目）` : '';
+    if (!WIN.confirm(`确定要永久删除 ${deletableIds.size} 条提示词吗？${tip} 删除后无法恢复！`)) return;
+
+    try {
+      await PR.updatePrompts(presetName, (list) => list.filter((p) => !deletableIds.has(getPromptId(p))));
+      const pData = getPresetStoreData(presetName);
+      pData.lockedIds = pData.lockedIds.filter((id) => !deletableIds.has(id));
+      pData.subPresets.forEach((sp) => {
+        if (sp.rules) deletableIds.forEach((id) => delete sp.rules[id]);
+      });
+      pData.folders.forEach((f) => {
+        if (Array.isArray(f.ids)) f.ids = f.ids.filter((id) => !deletableIds.has(id));
+        if (f.savedStates) deletableIds.forEach((id) => delete f.savedStates[id]);
+      });
+      saveStore();
+      state.batchSelectedIds.clear();
+      notify(`已批量删除 ${deletableIds.size} 条提示词`, 'info');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`批量删除失败：${err.message}`, 'error');
+    }
+  }
+
+  async function batchCopyPromptsToPresets() {
+    const selectedPrompts = state.prompts.filter(
+      (p) => state.batchSelectedIds.has(getPromptId(p)) && !isProtectedPrompt(p)
+    );
+    const targets = Array.from(state.batchCopyTargets);
+    if (selectedPrompts.length === 0 || targets.length === 0) {
+      notify('请先勾选普通提示词条目与目标预设', 'warning');
+      return;
+    }
+
+    let okCount = 0;
+    for (const targetPreset of targets) {
+      try {
+        await PR.updatePrompts(targetPreset, (list) => {
+          let cur = list.slice();
+          for (const prompt of selectedPrompts) {
+            if (targetPreset === state.currentPreset) {
+              cur.push(clonePromptForTarget(prompt, cur, ' (副本)', false));
+            } else {
+              cur = insertPromptByRelativeOrder(cur, state.prompts, prompt, true).list;
+            }
+          }
+          return cur;
+        });
+        okCount++;
+      } catch (err) {
+        console.error(`[NNPR] 批量复制到 ${targetPreset} 失败:`, err);
+      }
+    }
+
+    state.batchCopyOpen = false;
+    state.batchCopyTargets.clear();
+    state.batchCopySearch = '';
+    notify(`已按相对顺序将 ${selectedPrompts.length} 条复制到 ${okCount} 个预设`, 'success');
+    await refreshCurrentPreset(true);
+  }
+
+  // ===== 本地文件夹分组（记状态总开关 + 可选单选互斥） =====
+  function startNewFolder() {
+    const pData = getPresetStoreData(state.currentPreset);
+    state.creatingPrompt = null;
+    state.batchSelectMode = false;
+    state.copyPanelId = null;
+    state.folderPromptSearch = '';
+    state.editingFolder = {
+      id: 'f_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      name: `分组 ${pData.folders.length + 1}`,
+      exclusive: false,
+      ids: new Set(),
+      isNew: true,
+    };
+    renderModalContent(false);
+  }
+
+  function startEditFolder(folderId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const f = pData.folders.find((item) => item.id === folderId);
+    if (!f) return;
+    state.creatingPrompt = null;
+    state.batchSelectMode = false;
+    state.copyPanelId = null;
+    state.folderPromptSearch = '';
+    state.editingFolder = {
+      id: f.id,
+      name: f.name || '',
+      exclusive: Boolean(f.exclusive),
+      ids: new Set(Array.isArray(f.ids) ? f.ids : []),
+      isNew: false,
+    };
+    renderModalContent(false);
+  }
+
+  function saveEditingFolder() {
+    const draft = state.editingFolder;
+    if (!draft) return;
+    const cleanName = (draft.name || '').trim() || '未命名文件夹';
+    const pData = getPresetStoreData(state.currentPreset);
+    const idArr = Array.from(draft.ids);
+
+    pData.folders.forEach((f) => {
+      if (f.id !== draft.id && Array.isArray(f.ids)) {
+        f.ids = f.ids.filter((id) => !draft.ids.has(id));
+      }
+    });
+
+    if (draft.isNew) {
+      pData.folders.push({
+        id: draft.id,
+        name: cleanName,
+        exclusive: Boolean(draft.exclusive),
+        ids: idArr,
+        collapsed: false,
+        muted: false,
+        savedStates: {},
+      });
+    } else {
+      const idx = pData.folders.findIndex((f) => f.id === draft.id);
+      if (idx >= 0) {
+        pData.folders[idx] = {
+          ...pData.folders[idx],
+          name: cleanName,
+          exclusive: Boolean(draft.exclusive),
+          ids: idArr,
+        };
+      }
+    }
+    saveStore();
+    state.editingFolder = null;
+    notify(`文件夹「${cleanName}」已保存`, 'success');
+    renderModalContent(false);
+  }
+
+  function deleteFolder(folderId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const f = pData.folders.find((item) => item.id === folderId);
+    if (!f) return;
+    if (!WIN.confirm(`确定解散文件夹「${f.name}」吗？（不会删除里面的提示词，它们会回到未分组列表）`)) return;
+    pData.folders = pData.folders.filter((item) => item.id !== folderId);
+    saveStore();
+    if (state.editingFolder && state.editingFolder.id === folderId) state.editingFolder = null;
+    notify(`已解散文件夹「${f.name}」`, 'info');
+    renderModalContent(true);
+  }
+
+  function moveFolder(folderId, direction) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const idx = pData.folders.findIndex((f) => f.id === folderId);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= pData.folders.length) return;
+    const [item] = pData.folders.splice(idx, 1);
+    pData.folders.splice(targetIdx, 0, item);
+    saveStore();
+    renderModalContent(true);
+  }
+
+  function toggleFolderCollapse(folderId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const f = pData.folders.find((item) => item.id === folderId);
+    if (!f) return;
+    f.collapsed = !f.collapsed;
+    saveStore();
+    renderModalContent(true);
+  }
+
+  async function toggleFolderMaster(folderId) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const pData = getPresetStoreData(presetName);
+    const f = pData.folders.find((item) => item.id === folderId);
+    if (!f) return;
+    const idSet = new Set(Array.isArray(f.ids) ? f.ids : []);
+    if (idSet.size === 0) {
+      notify('该文件夹里还没有条目', 'warning');
+      return;
+    }
+
+    const members = state.prompts.filter((p) => idSet.has(getPromptId(p)));
+    if (members.length === 0) return;
+
+    if (!f.muted) {
+      const snap = {};
+      members.forEach((p) => {
+        snap[getPromptId(p)] = Boolean(p.enabled);
+      });
+      f.savedStates = snap;
+      f.muted = true;
+      saveStore();
+
+      members.forEach((p) => {
+        p.enabled = false;
+      });
+      renderModalContent(true);
+
+      try {
+        await PR.updatePrompts(presetName, (list) =>
+          list.map((p) => (idSet.has(getPromptId(p)) ? { ...p, enabled: false } : p))
+        );
+        notify(`已关闭「${f.name}」（已记住原开关状态）`, 'info');
+      } catch (err) {
+        notify(`操作失败：${err.message}`, 'error');
+        await refreshCurrentPreset(true);
+      }
+    } else {
+      const saved = f.savedStates || {};
+      const nextStateMap = {};
+      let keptFirst = false;
+      members.forEach((p) => {
+        const pid = getPromptId(p);
+        let on = Boolean(saved[pid]);
+        if (f.exclusive && on) {
+          if (keptFirst) on = false;
+          else keptFirst = true;
+        }
+        nextStateMap[pid] = on;
+      });
+
+      f.muted = false;
+      f.savedStates = {};
+      saveStore();
+
+      members.forEach((p) => {
+        p.enabled = nextStateMap[getPromptId(p)];
+      });
+      renderModalContent(true);
+
+      try {
+        await PR.updatePrompts(presetName, (list) =>
+          list.map((p) => (idSet.has(getPromptId(p)) ? { ...p, enabled: Boolean(nextStateMap[getPromptId(p)]) } : p))
+        );
+        notify(`已恢复「${f.name}」的开关状态`, 'success');
+      } catch (err) {
+        notify(`操作失败：${err.message}`, 'error');
+        await refreshCurrentPreset(true);
+      }
+    }
+  }
+
+  // ===== 跨预设缝合对比、相对顺序补齐、查找与批量替换 =====
+  function getActiveScanPool() {
+    const cfg = state.store.scanConfig || { mode: 'whitelist', whitelist: [], blacklist: [] };
+    const allSet = new Set(state.allNames);
+    if (cfg.mode === 'whitelist') {
+      return (cfg.whitelist || []).filter((n) => allSet.has(n));
+    }
+    if (cfg.mode === 'blacklist') {
+      const bl = new Set(cfg.blacklist || []);
+      return state.allNames.filter((n) => !bl.has(n));
+    }
+    return state.allNames.slice();
+  }
+
+  function initCrossViewDefaults() {
+    refreshPresetsLite();
+    const pool = getActiveScanPool();
+    if (!state.crossRefPreset || !state.allNames.includes(state.crossRefPreset)) {
+      state.crossRefPreset =
+        (state.loadedPresetName && state.allNames.includes(state.loadedPresetName) ? state.loadedPresetName : '') ||
+        pool[0] ||
+        state.allNames[0] ||
+        '';
+    }
+    if (state.crossCompareTargets.size === 0 && pool.length > 1) {
+      pool.forEach((n) => {
+        if (n !== state.crossRefPreset) state.crossCompareTargets.add(n);
+      });
+    }
+  }
+
+  function normalizeTextForCompare(text) {
+    return String(text || '').replace(/\r\n/g, '\n').trim();
+  }
+
+  function computeTextSimilarity(a, b) {
+    const s1 = normalizeTextForCompare(a).replace(/\s+/g, '');
+    const s2 = normalizeTextForCompare(b).replace(/\s+/g, '');
+    if (!s1 && !s2) return 1;
+    if (!s1 || !s2) return 0;
+    if (s1 === s2) return 1;
+    if (s1.length < 2 || s2.length < 2) return s1 === s2 ? 1 : 0;
+    const map = new Map();
+    for (let i = 0; i < s1.length - 1; i++) {
+      const bg = s1.slice(i, i + 2);
+      map.set(bg, (map.get(bg) || 0) + 1);
+    }
+    let hits = 0;
+    for (let i = 0; i < s2.length - 1; i++) {
+      const bg = s2.slice(i, i + 2);
+      const cnt = map.get(bg) || 0;
+      if (cnt > 0) {
+        map.set(bg, cnt - 1);
+        hits++;
+      }
+    }
+    return (2 * hits) / (s1.length - 1 + (s2.length - 1));
+  }
+
+  async function runCrossCompare() {
+    const refPreset = state.crossRefPreset;
+    const targets = Array.from(state.crossCompareTargets).filter(
+      (n) => n !== refPreset && state.allNames.includes(n)
+    );
+    if (!refPreset) {
+      notify('请先选择一个参考预设', 'warning');
+      return;
+    }
+    if (targets.length === 0) {
+      notify('请至少勾选一个要对比的目标预设', 'warning');
+      return;
+    }
+
+    state.crossCompareLoading = true;
+    state.crossCompareProgress = `正在读取参考预设「${refPreset}」...`;
+    renderModalContent(false);
+
+    try {
+      const refPrompts = await PR.getPrompts(refPreset);
+      const targetSnapshots = {};
+      const diffs = [];
+      const missingInTargets = [];
+      const extraInTargets = [];
+      const sameItems = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const tPreset = targets[i];
+        state.crossCompareProgress = `正在对比 (${i + 1}/${targets.length})：${tPreset}`;
+        renderModalContent(true);
+        const tPrompts = await PR.getPrompts(tPreset);
+        targetSnapshots[tPreset] = tPrompts;
+
+        const matchedTargetIds = new Set();
+        const refMatchedIds = new Set();
+
+        for (const rP of refPrompts) {
+          const rId = getPromptId(rP);
+          const rName = (rP.name || '').trim();
+          const rContent = normalizeTextForCompare(rP.content);
+          let matchedT = null;
+          let matchReason = '同 ID / 同名不同内容';
+          let sim = 0;
+
+          // 1. 优先按同 ID 匹配（尤其对系统/占位条目精准对齐）
+          if (rId) {
+            matchedT = tPrompts.find((tP) => !matchedTargetIds.has(getPromptId(tP)) && getPromptId(tP) === rId);
+          }
+          // 2. 其次按同名匹配
+          if (!matchedT && rName) {
+            matchedT = tPrompts.find((tP) => !matchedTargetIds.has(getPromptId(tP)) && (tP.name || '').trim() === rName);
+            if (matchedT) matchReason = '同名不同内容';
+          }
+          // 3. 非占位条按高相似度 (>=0.62) 匹配
+          if (!matchedT && !isPlaceholderPrompt(rP) && rContent.length >= 6) {
+            let bestScore = 0;
+            let bestEntry = null;
+            for (const tP of tPrompts) {
+              if (matchedTargetIds.has(getPromptId(tP)) || isPlaceholderPrompt(tP)) continue;
+              const score = computeTextSimilarity(rContent, tP.content);
+              if (score > bestScore) {
+                bestScore = score;
+                bestEntry = tP;
+              }
+            }
+            if (bestEntry && bestScore >= 0.62) {
+              matchedT = bestEntry;
+              sim = bestScore;
+              matchReason = `内容相似 ${Math.round(sim * 100)}%`;
+            }
+          }
+
+          if (matchedT) {
+            const tId = getPromptId(matchedT);
+            matchedTargetIds.add(tId);
+            refMatchedIds.add(rId);
+            const tContent = normalizeTextForCompare(matchedT.content);
+            if (rContent === tContent) {
+              sameItems.push({ refPreset, targetPreset: tPreset, refEntry: rP, targetEntry: matchedT });
+            } else {
+              diffs.push({
+                key: `${refPreset}::${rId}::${tPreset}::${tId}`,
+                refPreset,
+                targetPreset: tPreset,
+                refEntry: rP,
+                targetEntry: matchedT,
+                reason: matchReason,
+                sim: sim || computeTextSimilarity(rContent, tContent),
+              });
+            }
+          }
+        }
+
+        // 目标预设缺少的条目
+        for (const rP of refPrompts) {
+          if (!refMatchedIds.has(getPromptId(rP))) {
+            missingInTargets.push({ refPreset, targetPreset: tPreset, entry: rP });
+          }
+        }
+
+        // 目标预设多出来的条目
+        for (const tP of tPrompts) {
+          if (!matchedTargetIds.has(getPromptId(tP))) {
+            extraInTargets.push({ refPreset, targetPreset: tPreset, entry: tP });
+          }
+        }
+      }
+
+      state.crossCompareResult = {
+        refPreset,
+        refPrompts,
+        targetSnapshots,
+        targets,
+        diffs,
+        missingInTargets,
+        extraInTargets,
+        sameItems,
+      };
+      notify(`对比完成：不同 ${diffs.length} 处，缺少 ${missingInTargets.length} 条，多出 ${extraInTargets.length} 条`, 'success');
+    } catch (err) {
+      notify(`对比失败：${err.message}`, 'error');
+    } finally {
+      state.crossCompareLoading = false;
+      state.crossCompareProgress = '';
+      renderModalContent(false);
+    }
+  }
+
+  async function syncComparedDiff(diffKey, dir) {
+    const res = state.crossCompareResult;
+    if (!res) return;
+    const item = res.diffs.find((d) => d.key === diffKey);
+    if (!item) return;
+
+    const srcEntry = dir === 'ref-to-target' ? item.refEntry : item.targetEntry;
+    const dstPreset = dir === 'ref-to-target' ? item.targetPreset : item.refPreset;
+    const dstId = getPromptId(dir === 'ref-to-target' ? item.targetEntry : item.refEntry);
+    const label = dir === 'ref-to-target' ? `参考 → ${item.targetPreset}` : `${item.targetPreset} → 参考`;
+
+    if (!WIN.confirm(`确定执行正文覆盖同步（${label}）吗？只替换该条目正文，不会动模型采样参数。`)) return;
+
+    try {
+      await PR.updatePrompts(dstPreset, (list) =>
+        list.map((p) => (getPromptId(p) === dstId ? { ...p, content: srcEntry.content || '' } : p))
+      );
+      if (dir === 'ref-to-target') item.targetEntry.content = srcEntry.content || '';
+      else item.refEntry.content = srcEntry.content || '';
+      res.diffs = res.diffs.filter((d) => d.key !== diffKey);
+      res.sameItems.push({
+        refPreset: item.refPreset,
+        targetPreset: item.targetPreset,
+        refEntry: item.refEntry,
+        targetEntry: item.targetEntry,
+      });
+      notify(`已覆盖同步：${label}`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`同步失败：${err.message}`, 'error');
+    }
+  }
+
+  // 单条按相对顺序补齐（missing: 参考→目标；extra: 目标→参考）
+  async function copyMissingComparedPrompt(listType, idx) {
+    const res = state.crossCompareResult;
+    if (!res) return;
+    const arr = listType === 'missing' ? res.missingInTargets : res.extraInTargets;
+    const item = arr[idx];
+    if (!item) return;
+
+    const dstPreset = listType === 'missing' ? item.targetPreset : item.refPreset;
+    const refOrderList =
+      listType === 'missing' ? res.refPrompts : res.targetSnapshots[item.targetPreset] || [];
+
+    let placedInfo = null;
+    try {
+      await PR.updatePrompts(dstPreset, (list) => {
+        placedInfo = insertPromptByRelativeOrder(list, refOrderList, item.entry, true);
+        return placedInfo.list;
+      });
+      arr.splice(idx, 1);
+      const posTip =
+        placedInfo?.placed === 'after_prev'
+          ? `（已插在「${placedInfo.anchorName}」下方）`
+          : placedInfo?.placed === 'before_next'
+          ? `（已插在「${placedInfo.anchorName}」上方）`
+          : placedInfo?.placed === 'skipped_protected'
+          ? '（系统占位条已存在，已跳过）'
+          : '（未找到相邻锚点，已放末尾）';
+      notify(`已补齐到「${dstPreset}」${posTip}`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`补齐失败：${err.message}`, 'error');
+    }
+  }
+
+  async function copyAllMissingToTargets() {
+    const res = state.crossCompareResult;
+    if (!res || res.missingInTargets.length === 0) return;
+    if (!WIN.confirm(`确定按参考预设的相对顺序，一键补齐全部 ${res.missingInTargets.length} 条缺少条目吗？`)) return;
+
+    const byPreset = new Map();
+    res.missingInTargets.forEach((m) => {
+      if (!byPreset.has(m.targetPreset)) byPreset.set(m.targetPreset, []);
+      byPreset.get(m.targetPreset).push(m.entry);
+    });
+
+    let okPresets = 0;
+    for (const [dstPreset, entriesToAdd] of byPreset.entries()) {
+      try {
+        await PR.updatePrompts(dstPreset, (list) => {
+          let cur = list.slice();
+          for (const entry of entriesToAdd) {
+            cur = insertPromptByRelativeOrder(cur, res.refPrompts, entry, true).list;
+          }
+          return cur;
+        });
+        okPresets++;
+      } catch (err) {
+        console.error(`[NNPR] 补齐 ${dstPreset} 失败:`, err);
+      }
+    }
+    res.missingInTargets = [];
+    notify(`已按相对顺序一键补齐到 ${okPresets} 个预设`, 'success');
+    renderModalContent(true);
+  }
+
+  async function unifyComparedPairState(presetA, idA, presetB, idB, mode) {
+    const pairs = [
+      [presetA, idA],
+      [presetB, idB],
+    ];
+    try {
+      for (const [pName, pid] of pairs) {
+        await PR.updatePrompts(pName, (list) =>
+          list.map((p) => {
+            if (getPromptId(p) !== pid) return p;
+            if (mode === 'on') return { ...p, enabled: true };
+            if (mode === 'off') return { ...p, enabled: false };
+            return p;
+          })
+        );
+      }
+      notify(mode === 'on' ? '两边已统一开启' : '两边已统一关闭', 'success');
+    } catch (err) {
+      notify(`统一状态失败：${err.message}`, 'error');
+    }
+  }
+
+  async function syncComparedPromptMeta(refPreset, refId, targetPreset, targetId) {
+    try {
+      const refPrompts = await PR.getPrompts(refPreset);
+      const src = refPrompts.find((p) => getPromptId(p) === refId);
+      if (!src) {
+        notify('未找到参考预设源条目', 'warning');
+        return;
+      }
+      const posInfo = getPromptPositionInfo(src);
+      await PR.updatePrompts(targetPreset, (list) =>
+        list.map((p) => {
+          if (getPromptId(p) !== targetId) return p;
+          const next = { ...p, enabled: Boolean(src.enabled) };
+          if (!isPlaceholderPrompt(next)) {
+            next.role = getPromptRole(src);
+            applyPromptPosition(next, posInfo);
+          }
+          return next;
+        })
+      );
+      notify(`已将开关/角色/插入位置同步至「${targetPreset}」`, 'success');
+    } catch (err) {
+      notify(`同步设置失败：${err.message}`, 'error');
+    }
+  }
+
+  async function saveCrossMerge(diffKey, saveTarget) {
+    const res = state.crossCompareResult;
+    if (!res) return;
+    const item = res.diffs.find((d) => d.key === diffKey);
+    if (!item) return;
+    const newText = state.crossMergeDraft;
+
+    try {
+      if (saveTarget === 'ref' || saveTarget === 'both') {
+        await PR.updatePrompts(item.refPreset, (list) =>
+          list.map((p) => (getPromptId(p) === getPromptId(item.refEntry) ? { ...p, content: newText } : p))
+        );
+        item.refEntry.content = newText;
+      }
+      if (saveTarget === 'target' || saveTarget === 'both') {
+        await PR.updatePrompts(item.targetPreset, (list) =>
+          list.map((p) => (getPromptId(p) === getPromptId(item.targetEntry) ? { ...p, content: newText } : p))
+        );
+        item.targetEntry.content = newText;
+      }
+
+      if (normalizeTextForCompare(item.refEntry.content) === normalizeTextForCompare(item.targetEntry.content)) {
+        res.diffs = res.diffs.filter((d) => d.key !== diffKey);
+        res.sameItems.push({
+          refPreset: item.refPreset,
+          targetPreset: item.targetPreset,
+          refEntry: item.refEntry,
+          targetEntry: item.targetEntry,
+        });
+        state.crossMergeKey = null;
+      }
+      const labelMap = { ref: '参考预设', target: `对比预设「${item.targetPreset}」`, both: '两个预设（已合并对齐）' };
+      notify(`已保存到 ${labelMap[saveTarget]}`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  async function runCrossBatchPreview() {
+    const findStr = state.crossBatchFind;
+    if (!findStr) {
+      notify('请先输入查找内容', 'warning');
+      return;
+    }
+    const pool = getActiveScanPool();
+    if (pool.length === 0) {
+      notify('当前扫描名单为空，请先在「扫描名单」勾选要扫描的预设', 'warning');
+      return;
+    }
+
+    const escaped = findStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, state.crossBatchCase ? 'g' : 'gi');
+
+    state.crossBatchLoading = true;
+    state.crossBatchPreview = null;
+    state.crossBatchSelectedPresets.clear();
+    renderModalContent(false);
+
+    const matchedPresets = [];
+    let totalMatches = 0;
+
+    try {
+      for (let i = 0; i < pool.length; i++) {
+        const pName = pool[i];
+        if (i % 4 === 0 || i === pool.length - 1) {
+          state.crossBatchProgress = `正在扫描 (${i + 1}/${pool.length})：${pName}`;
+          renderModalContent(true);
+        }
+        const prompts = await PR.getPrompts(pName);
+        const hitEntries = [];
+        let presetHits = 0;
+        for (const p of prompts) {
+          if (state.crossBatchScope === 'on' && !p.enabled) continue;
+          if (state.crossBatchScope === 'off' && p.enabled) continue;
+          const hits = (p.content || '').match(regex);
+          if (hits && hits.length > 0) {
+            presetHits += hits.length;
+            hitEntries.push({ id: getPromptId(p), name: p.name || getPromptId(p), count: hits.length });
+          }
+        }
+        if (hitEntries.length > 0) {
+          totalMatches += presetHits;
+          matchedPresets.push({ preset: pName, totalHits: presetHits, entries: hitEntries });
+          state.crossBatchSelectedPresets.add(pName);
+        }
+      }
+      state.crossBatchPreview = { scannedCount: pool.length, totalMatches, presets: matchedPresets };
+      notify(`扫描完 ${pool.length} 个预设，命中 ${matchedPresets.length} 个共 ${totalMatches} 处`, 'success');
+    } catch (err) {
+      notify(`扫描失败：${err.message}`, 'error');
+    } finally {
+      state.crossBatchLoading = false;
+      state.crossBatchProgress = '';
+      renderModalContent(false);
+    }
+  }
+
+  async function executeCrossBatchReplace() {
+    const findStr = state.crossBatchFind;
+    const targets = Array.from(state.crossBatchSelectedPresets);
+    if (!findStr || targets.length === 0) return;
+    if (!WIN.confirm(`确定在已勾选的 ${targets.length} 个预设中执行批量替换吗？（只替换条目正文，不动采样参数）`)) return;
+
+    const escaped = findStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, state.crossBatchCase ? 'g' : 'gi');
+    const replacement = state.crossBatchReplace;
+
+    state.crossBatchLoading = true;
+    let updatedPresets = 0;
+    let updatedEntries = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const pName = targets[i];
+        state.crossBatchProgress = `正在写入 (${i + 1}/${targets.length})：${pName}`;
+        renderModalContent(true);
+        let pChanged = 0;
+        await PR.updatePrompts(pName, (list) =>
+          list.map((p) => {
+            if (state.crossBatchScope === 'on' && !p.enabled) return p;
+            if (state.crossBatchScope === 'off' && p.enabled) return p;
+            const content = p.content || '';
+            if (!regex.test(content)) return p;
+            regex.lastIndex = 0;
+            pChanged++;
+            return { ...p, content: content.replace(regex, () => replacement) };
+          })
+        );
+        if (pChanged > 0) {
+          updatedPresets++;
+          updatedEntries += pChanged;
+        }
+      }
+      state.crossBatchPreview = null;
+      state.crossBatchSelectedPresets.clear();
+      notify(`跨预设替换完成：共更新 ${updatedPresets} 个预设、${updatedEntries} 条条目`, 'success');
+    } catch (err) {
+      notify(`跨预设替换失败：${err.message}`, 'error');
+    } finally {
+      state.crossBatchLoading = false;
+      state.crossBatchProgress = '';
+      renderModalContent(false);
+    }
+  }
+
+  async function openCrossBatchInlineEdit(presetName, promptId) {
+    try {
+      const prompts = await PR.getPrompts(presetName);
+      const found = prompts.find((p) => getPromptId(p) === promptId);
+      if (!found) {
+        notify('未找到该条目', 'warning');
+        return;
+      }
+      state.crossBatchEditTarget = {
+        preset: presetName,
+        id: promptId,
+        name: found.name || promptId,
+        content: found.content || '',
+      };
+      renderModalContent(true);
+    } catch (err) {
+      notify(`读取条目失败：${err.message}`, 'error');
+    }
+  }
+
+  async function saveCrossBatchInlineEdit() {
+    const t = state.crossBatchEditTarget;
+    if (!t) return;
+    try {
+      await PR.updatePrompts(t.preset, (list) =>
+        list.map((p) => (getPromptId(p) === t.id ? { ...p, content: t.content } : p))
+      );
+      notify(`已保存「${t.preset}」中的「${t.name}」`, 'success');
+      state.crossBatchEditTarget = null;
+      renderModalContent(true);
+    } catch (err) {
+      notify(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  async function runCrossFindPrompts() {
+    const q = state.crossFindQuery.trim().toLowerCase();
+    if (!q) {
+      notify('请先输入要找的关键词', 'warning');
+      return;
+    }
+    const pool = getActiveScanPool();
+    if (pool.length === 0) {
+      notify('当前扫描名单为空，请先在「扫描名单」选择范围', 'warning');
+      return;
+    }
+
+    state.crossFindLoading = true;
+    state.crossFindResults = null;
+    renderModalContent(false);
+
+    const results = [];
+    try {
+      for (let i = 0; i < pool.length; i++) {
+        const pName = pool[i];
+        if (i % 4 === 0 || i === pool.length - 1) {
+          state.crossFindProgress = `正在搜索 (${i + 1}/${pool.length})：${pName}`;
+          renderModalContent(true);
+        }
+        const prompts = await PR.getPrompts(pName);
+        for (const p of prompts) {
+          const title = p.name || '';
+          const content = p.content || '';
+          const hitTitle = title.toLowerCase().includes(q);
+          const idx = content.toLowerCase().indexOf(q);
+          if (hitTitle || idx >= 0) {
+            let snippet = '';
+            if (idx >= 0) {
+              const s = Math.max(0, idx - 24);
+              const end = Math.min(content.length, idx + q.length + 46);
+              snippet = (s > 0 ? '…' : '') + content.slice(s, end).replace(/\s+/g, ' ') + (end < content.length ? '…' : '');
+            } else {
+              snippet = content.slice(0, 65).replace(/\s+/g, ' ') + (content.length > 65 ? '…' : '');
+            }
+            results.push({
+              preset: pName,
+              id: getPromptId(p),
+              name: title || getPromptId(p),
+              enabled: Boolean(p.enabled),
+              snippet,
+            });
+          }
+        }
+      }
+      state.crossFindResults = { scannedCount: pool.length, items: results };
+      notify(`搜完 ${pool.length} 个预设，找到 ${results.length} 条匹配`, 'success');
+    } catch (err) {
+      notify(`搜索失败：${err.message}`, 'error');
+    } finally {
+      state.crossFindLoading = false;
+      state.crossFindProgress = '';
+      renderModalContent(false);
+    }
+  }
+
+  async function toggleCrossFoundPrompt(presetName, promptId) {
+    const item = state.crossFindResults?.items?.find((x) => x.preset === presetName && x.id === promptId);
+    const nextEnabled = item ? !item.enabled : true;
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) => (getPromptId(p) === promptId ? { ...p, enabled: nextEnabled } : p))
+      );
+      if (item) item.enabled = nextEnabled;
+      notify(`已${nextEnabled ? '开启' : '关闭'}「${presetName}」中的该条目`, 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`切换失败：${err.message}`, 'error');
+    }
+  }
+
+  async function jumpToCrossFoundPrompt(presetName, promptId) {
+    await openPreset(presetName);
+    const found = state.prompts.find((p) => getPromptId(p) === promptId);
+    if (found) {
+      state.selectedPromptId = promptId;
+      const dKey = `${presetName}:${promptId}`;
+      const savedDraft = state.unsavedDrafts[dKey];
+      state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
+      state.singleDraftContent = savedDraft ? savedDraft.content : found.content || '';
+      state.presetTab = 'replace';
+      state.replaceSubTab = 'single';
+      renderModalContent(false);
+    }
+  }
+
+  // ===== 液态玻璃样式、红绿 Diff、导出纯文本 =====
+  function applyGlassCustomStyle(root) {
+    if (!root) return;
+    root.setAttribute('data-theme', state.store.theme);
+    if (state.store.theme === 'glass-dark') {
+      const op = Math.max(15, Math.min(85, Number(state.store.glassOpacity ?? 38))) / 100;
+      const opBot = Math.max(0.10, +(op - 0.08).toFixed(2));
+      const blurPx = Math.max(4, Math.min(32, Number(state.store.glassBlur ?? 20)));
+      root.style.setProperty(
+        '--nn-bg',
+        `linear-gradient(145deg, rgba(38, 46, 64, ${op.toFixed(2)}), rgba(20, 24, 36, ${opBot.toFixed(2)}))`
+      );
+      root.style.setProperty('--nn-blur', `blur(${blurPx}px) saturate(165%)`);
+    } else {
+      root.style.removeProperty('--nn-bg');
+      root.style.removeProperty('--nn-blur');
+    }
+  }
+
+  function renderLineDiffHtml(refText, targetText) {
+    const a = normalizeTextForCompare(refText).split('\n');
+    const b = normalizeTextForCompare(targetText).split('\n');
+
+    if (a.length * b.length > 40000) {
+      return `
+        <div class="nnpr-diff-pane">
+          <div class="nnpr-muted" style="margin-bottom:4px;">文本较长，已切换为上下对照视图：</div>
+          <div class="nnpr-diff-line nnpr-diff-add">📌 参考预设：\n${escapeHtml(refText || '(空)')}</div>
+          <div class="nnpr-diff-line nnpr-diff-del">📘 对比预设：\n${escapeHtml(targetText || '(空)')}</div>
+        </div>
+      `;
+    }
+
+    const m = a.length;
+    const n = b.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (a[i] === b[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+        else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+
+    const lines = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        lines.push({ type: 'eq', text: a[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        lines.push({ type: 'add', text: a[i] });
+        i++;
+      } else {
+        lines.push({ type: 'del', text: b[j] });
+        j++;
+      }
+    }
+    while (i < m) lines.push({ type: 'add', text: a[i++] });
+    while (j < n) lines.push({ type: 'del', text: b[j++] });
+
+    return `
+      <div class="nnpr-muted" style="margin-top:6px;">
+        <span class="nnpr-diff-line nnpr-diff-add" style="display:inline-block;">＋ 绿底 = 参考预设独有</span>
+        <span class="nnpr-diff-line nnpr-diff-del" style="display:inline-block;">－ 红底 = 对比预设独有</span>
+      </div>
+      <div class="nnpr-diff-pane">
+        ${lines
+          .map((ln) => {
+            if (ln.type === 'add') return `<span class="nnpr-diff-line nnpr-diff-add">＋ ${escapeHtml(ln.text)}</span>`;
+            if (ln.type === 'del') return `<span class="nnpr-diff-line nnpr-diff-del">－ ${escapeHtml(ln.text)}</span>`;
+            return `<span class="nnpr-diff-line nnpr-diff-eq">　 ${escapeHtml(ln.text)}</span>`;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function formatPromptsAsReadableText(headerTitle, prompts) {
+    const lines = [`# ${headerTitle}`, ''];
+    for (const p of prompts) {
+      const status = p.enabled ? '开' : '关';
+      const role = getRoleBadgeInfo(p);
+      lines.push(`## ${p.name || getPromptId(p)} [${status} · ${role.label} · ${getPosBadgeText(p)}]`);
+      lines.push((p.content || '').trim() || '(空 / 占位符)');
+      lines.push('');
+    }
+    return lines.join('\n').trim();
+  }
+
+  async function exportReadableText(title, prompts, asFile = false) {
+    if (!prompts || prompts.length === 0) {
+      notify('没有可导出的条目', 'warning');
+      return;
+    }
+    const text = formatPromptsAsReadableText(title, prompts);
+    if (!asFile) {
+      const ok = await copyTextToClipboard(text);
+      notify(ok ? `已复制「${title}」（共 ${prompts.length} 条）到剪贴板` : '复制失败，请检查剪贴板权限', ok ? 'success' : 'error');
+      return;
+    }
+    try {
+      const BlobCtor = WIN.Blob || Blob;
+      const URLApi = WIN.URL || URL;
+      const blob = new BlobCtor([text], { type: 'text/plain;charset=utf-8' });
+      const url = URLApi.createObjectURL(blob);
+      const a = DOC.createElement('a');
+      a.href = url;
+      a.download = `${title.replace(/[\\/:*?"<>|]/g, '_')}.txt`;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      DOC.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          a.remove();
+          URLApi.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }, 15000);
+      notify('已触发 .txt 下载（若独立浏览器拦截，请点复制纯文本）', 'info');
+    } catch (err) {
+      notify(`下载失败：${err.message}`, 'warning');
+    }
+  }
+
+  function batchMoveSelectedToFolder(targetFolderId) {
+    const ids = Array.from(state.batchSelectedIds);
+    if (ids.length === 0) {
+      notify('请先勾选至少一条提示词', 'warning');
+      return;
+    }
+    const pData = getPresetStoreData(state.currentPreset);
+    const idSet = new Set(ids);
+
+    pData.folders.forEach((f) => {
+      if (Array.isArray(f.ids)) f.ids = f.ids.filter((id) => !idSet.has(id));
+    });
+
+    if (!targetFolderId || targetFolderId === '__none__') {
+      saveStore();
+      notify(`已将 ${ids.length} 条移出文件夹`, 'info');
+      renderModalContent(true);
+      return;
+    }
+
+    const folder = pData.folders.find((f) => f.id === targetFolderId);
+    if (!folder) return;
+    if (!Array.isArray(folder.ids)) folder.ids = [];
+    ids.forEach((id) => {
+      if (!folder.ids.includes(id)) folder.ids.push(id);
+    });
+    saveStore();
+    notify(`已将 ${ids.length} 条移入文件夹「${folder.name}」`, 'success');
+    renderModalContent(true);
+  }
+
+  function batchQuickCreateFolder() {
+    const ids = Array.from(state.batchSelectedIds);
+    if (ids.length === 0) {
+      notify('请先勾选至少一条提示词', 'warning');
+      return;
+    }
+    const pData = getPresetStoreData(state.currentPreset);
+    const cleanName = (state.batchNewFolderName || '').trim() || `分组 ${pData.folders.length + 1}`;
+    const idSet = new Set(ids);
+
+    pData.folders.forEach((f) => {
+      if (Array.isArray(f.ids)) f.ids = f.ids.filter((id) => !idSet.has(id));
+    });
+
+    pData.folders.push({
+      id: 'f_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      name: cleanName,
+      exclusive: Boolean(state.batchNewFolderExclusive),
+      ids,
+      collapsed: true,
+      muted: false,
+      savedStates: {},
+    });
+    saveStore();
+    state.batchSelectedIds.clear();
+    state.batchNewFolderOpen = false;
+    state.batchNewFolderName = '';
+    state.batchNewFolderExclusive = false;
+    notify(`已新建文件夹「${cleanName}」并放入 ${ids.length} 条`, 'success');
+    renderModalContent(true);
+  }
+
+  function computeCurrentPresetAudit() {
+    const empties = [];
+    const contentMap = new Map();
+    for (const p of state.prompts) {
+      if (isPlaceholderPrompt(p)) continue;
+      const norm = normalizeTextForCompare(p.content);
+      if (!norm) {
+        empties.push(p);
+      } else {
+        if (!contentMap.has(norm)) contentMap.set(norm, []);
+        contentMap.get(norm).push(p);
+      }
+    }
+    const dupGroups = Array.from(contentMap.values()).filter((grp) => grp.length > 1);
+    return { empties, dupGroups };
+  }
+
+  // ===== 子预设方案管理（只控制条目开关，不碰采样参数） =====
+  function createSnapshotSubPreset() {
+    const pData = getPresetStoreData(state.currentPreset);
+    const lockedSet = new Set(pData.lockedIds);
+    const rules = {};
+    for (const p of state.prompts) {
+      const pid = getPromptId(p);
+      rules[pid] = lockedSet.has(pid) ? 'keep' : p.enabled ? 'on' : 'off';
+    }
+    state.editingSubPreset = { id: uid(), name: `子方案 ${pData.subPresets.length + 1}`, rules, isNew: true };
+    state.subEntrySearch = '';
+    renderModalContent(false);
+  }
+
+  function startNewEmptySubPreset() {
+    const pData = getPresetStoreData(state.currentPreset);
+    state.editingSubPreset = { id: uid(), name: `子方案 ${pData.subPresets.length + 1}`, rules: {}, isNew: true };
+    state.subEntrySearch = '';
+    renderModalContent(false);
+  }
+
+  function startEditSubPreset(subId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const found = pData.subPresets.find((s) => s.id === subId);
+    if (!found) return;
+    state.editingSubPreset = { id: found.id, name: found.name, rules: { ...(found.rules || {}) }, isNew: false };
+    state.subEntrySearch = '';
+    renderModalContent(false);
+  }
+
+  function saveEditingSubPreset() {
+    const draft = state.editingSubPreset;
+    if (!draft) return;
+    const cleanName = (draft.name || '').trim() || '未命名子方案';
+    const pData = getPresetStoreData(state.currentPreset);
+    if (draft.isNew) {
+      pData.subPresets.push({ id: draft.id, name: cleanName, rules: draft.rules });
+    } else {
+      const idx = pData.subPresets.findIndex((s) => s.id === draft.id);
+      if (idx >= 0) pData.subPresets[idx] = { ...pData.subPresets[idx], id: draft.id, name: cleanName, rules: draft.rules };
+    }
+    saveStore();
+    state.editingSubPreset = null;
+    notify(`子方案「${cleanName}」已保存`, 'success');
+    renderModalContent(false);
+  }
+
+  function moveSubPreset(subId, direction) {
+    const pData = getPresetStoreData(state.currentPreset);
+    const idx = pData.subPresets.findIndex((s) => s.id === subId);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= pData.subPresets.length) return;
+    const [item] = pData.subPresets.splice(idx, 1);
+    pData.subPresets.splice(targetIdx, 0, item);
+    saveStore();
+    renderModalContent(true);
+  }
+
+  function deleteSubPreset(subId) {
+    const pData = getPresetStoreData(state.currentPreset);
+    pData.subPresets = pData.subPresets.filter((s) => s.id !== subId);
+    saveStore();
+    notify('子方案已删除', 'info');
+    renderModalContent(true);
+  }
+
+  async function applySubPreset(subId) {
+    const presetName = state.currentPreset;
+    const pData = getPresetStoreData(presetName);
+    const sub = pData.subPresets.find((s) => s.id === subId);
+    if (!sub) return;
+
+    const lockedSet = new Set(pData.lockedIds);
+    const rules = sub.rules || {};
+    const defaultUnknown = state.store.subPresetUnknownRule === 'keep' ? 'keep' : 'off';
+    let changedCount = 0;
+
+    try {
+      let finalList = [];
+      await PR.updatePrompts(presetName, (list) => {
+        const nextList = list.map((p) => {
+          const pid = getPromptId(p);
+          const rule = rules[pid] || defaultUnknown;
+          if (rule === 'keep') return { ...p };
+          if (rule === 'off' && lockedSet.has(pid)) return { ...p };
+          const nextEnabled = rule === 'on';
+          if (Boolean(p.enabled) !== nextEnabled) changedCount++;
+          return { ...p, enabled: nextEnabled };
+        });
+
+        for (const f of pData.folders || []) {
+          if (!f.exclusive || !Array.isArray(f.ids) || f.ids.length === 0) continue;
+          const idSet = new Set(f.ids);
+          let keptOne = false;
+          for (const p of nextList) {
+            if (!idSet.has(getPromptId(p)) || !p.enabled) continue;
+            if (!keptOne) keptOne = true;
+            else {
+              p.enabled = false;
+              changedCount++;
+            }
+          }
+        }
+        finalList = nextList;
+        return nextList;
+      });
+
+      syncFolderMutedAfterBulkChange(pData, finalList);
+      notify(`已应用「${sub.name}」，变更 ${changedCount} 条（未动采样参数）`, 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`应用子方案失败：${err.message}`, 'error');
+    }
+  }
+
+  async function saveInlinePreviewPrompt(promptId) {
+    const presetName = state.currentPreset;
+    if (!presetName) return;
+    const orig = state.prompts.find((p) => getPromptId(p) === promptId);
+    if (!orig) return;
+    const dKey = `${presetName}:${promptId}`;
+    const nextContent =
+      dKey in state.inlinePreviewDrafts
+        ? state.inlinePreviewDrafts[dKey]
+        : state.unsavedDrafts[dKey]?.content ?? orig.content ?? '';
+    state.lastSavedSnapshots[dKey] = { name: orig.name || '', content: orig.content || '' };
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) => (getPromptId(p) === promptId ? { ...p, content: nextContent } : p))
+      );
+      delete state.inlinePreviewDrafts[dKey];
+      delete state.unsavedDrafts[dKey];
+      if (state.selectedPromptId === promptId) state.singleDraftContent = nextContent;
+      state.prompts = await PR.getPrompts(presetName);
+      notify('已保存条目修改', 'success');
+      renderModalContent(true);
+    } catch (err) {
+      notify(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  function countSingleFindMatches(content, needle, caseSensitive) {
+    if (!needle) return 0;
+    const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(esc, caseSensitive ? 'g' : 'gi');
+    const m = String(content || '').match(re);
+    return m ? m.length : 0;
+  }
+
+  function runSinglePromptReplace() {
+    const needle = state.singleFindText;
+    if (!needle) {
+      notify('请先输入要查找的内容', 'warning');
+      return;
+    }
+    const currentText = String(state.singleDraftContent || '');
+    const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(esc, state.singleFindCase ? 'g' : 'gi');
+    const matches = currentText.match(re);
+    if (!matches || matches.length === 0) {
+      notify('当前条目未找到匹配内容', 'warning');
+      return;
+    }
+    state.singleDraftContent = currentText.replace(re, () => state.singleReplaceText || '');
+    if (state.currentPreset && state.selectedPromptId) {
+      const dKey = `${state.currentPreset}:${state.selectedPromptId}`;
+      state.unsavedDrafts[dKey] = { name: state.singleDraftName, content: state.singleDraftContent };
+      if (state.expandedPreviewIds.has(state.selectedPromptId)) {
+        state.inlinePreviewDrafts[dKey] = state.singleDraftContent;
+      }
+    }
+    notify(`已在本条替换 ${matches.length} 处，记得点「保存覆盖」生效`, 'success');
+    renderModalContent(true);
+  }
+
+  async function saveSinglePrompt() {
+    const presetName = state.currentPreset;
+    const targetId = state.selectedPromptId;
+    if (!presetName || !targetId) return;
+    const key = `${presetName}:${targetId}`;
+    const prev = state.prompts.find((p) => getPromptId(p) === targetId);
+    if (prev) {
+      state.lastSavedSnapshots[key] = { name: prev.name || '', content: prev.content || '' };
+    }
+    try {
+      await PR.updatePrompts(presetName, (list) =>
+        list.map((p) =>
+          getPromptId(p) === targetId
+            ? { ...p, name: state.singleDraftName, content: state.singleDraftContent }
+            : p
+        )
+      );
+      delete state.unsavedDrafts[key];
+      notify('条目内容已保存（已保留上一版快照可撤回）', 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  function undoSinglePrompt() {
+    const key = `${state.currentPreset}:${state.selectedPromptId}`;
+    const snap = state.lastSavedSnapshots[key];
+    if (!snap) {
+      notify('暂无可撤回的上一版快照', 'warning');
+      return;
+    }
+    if (!WIN.confirm('确定将编辑框恢复为上一次保存前的内容吗？（恢复后点「保存覆盖」即写入预设）')) return;
+    state.singleDraftName = snap.name;
+    state.singleDraftContent = snap.content;
+    state.unsavedDrafts[key] = { name: snap.name, content: snap.content };
+    notify('已恢复上一版内容，记得点「保存覆盖」写入', 'info');
+    renderModalContent(true);
+  }
+
+  function insertSnippet(snippetType, targetId = 'nnpr-single-textarea') {
+    const ta = DOC.getElementById(targetId || 'nnpr-single-textarea');
+    if (!ta) return;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    const val = ta.value;
+    const selected = val.slice(start, end);
+
+    const pairs = {
+      bold: ['**', '**'],
+      italic: ['*', '*'],
+      angle: ['<', '>'],
+      quote: ['"', '"'],
+      bracket: ['[', ']'],
+      brace: ['{{', '}}'],
+      icode: ['`', '`'],
+    };
+    const plains = {
+      dash: '- ',
+      h1: '# ',
+      h2: '## ',
+      h3: '### ',
+      user: '{{user}}',
+      char: '{{char}}',
+      tagend: '</>',
+      hr: '\n---\n',
+    };
+
+    let insertText = '';
+    let cursorOffset = 0;
+    if (snippetType === 'tagpair') {
+      insertText = selected ? `<${selected}></${selected}>` : '<></>';
+      cursorOffset = selected ? selected.length + 2 : 1;
+    } else if (pairs[snippetType]) {
+      const [pre, suf] = pairs[snippetType];
+      insertText = `${pre}${selected}${suf}`;
+      cursorOffset = selected ? insertText.length : pre.length;
+    } else if (plains[snippetType]) {
+      insertText = plains[snippetType];
+      cursorOffset = insertText.length;
+    } else {
+      return;
+    }
+
+    ta.value = val.slice(0, start) + insertText + val.slice(end);
+    if (targetId === 'nnpr-new-prompt-content') {
+      if (state.creatingPrompt) state.creatingPrompt.content = ta.value;
+    } else {
+      state.singleDraftContent = ta.value;
+    }
+    const nextPos = start + cursorOffset;
+    ta.focus();
+    ta.setSelectionRange(nextPos, nextPos);
+  }
+
+  function computeBatchMatches() {
+    const findStr = state.batchFind;
+    if (!findStr) {
+      notify('请先输入查找内容', 'warning');
+      return;
+    }
+    const escaped = findStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, state.batchCaseSensitive ? 'g' : 'gi');
+    const matched = [];
+    let totalMatches = 0;
+
+    for (const p of state.prompts) {
+      if (state.batchScope === 'on' && !p.enabled) continue;
+      if (state.batchScope === 'off' && p.enabled) continue;
+      const hits = (p.content || '').match(regex);
+      if (hits && hits.length > 0) {
+        totalMatches += hits.length;
+        matched.push({ id: getPromptId(p), name: p.name || getPromptId(p), count: hits.length });
+      }
+    }
+    state.batchPreview = { totalMatches, entries: matched };
+    renderModalContent(true);
+  }
+
+  async function executeBatchReplace() {
+    const findStr = state.batchFind;
+    if (!findStr) return;
+    const escaped = findStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, state.batchCaseSensitive ? 'g' : 'gi');
+    const replacement = state.batchReplace;
+    let affected = 0;
+
+    try {
+      await PR.updatePrompts(state.currentPreset, (list) =>
+        list.map((p) => {
+          if (state.batchScope === 'on' && !p.enabled) return p;
+          if (state.batchScope === 'off' && p.enabled) return p;
+          const content = p.content || '';
+          if (!regex.test(content)) return p;
+          regex.lastIndex = 0;
+          affected++;
+          return { ...p, content: content.replace(regex, () => replacement) };
+        })
+      );
+      state.batchPreview = null;
+      notify(`已替换 ${affected} 条提示词`, 'success');
+      await refreshCurrentPreset(true);
+    } catch (err) {
+      notify(`替换失败：${err.message}`, 'error');
+    }
+  }
+
+  function cycleTheme() {
+    const order = ['glass-dark', 'dark', 'light'];
+    state.store.theme = order[(order.indexOf(state.store.theme) + 1) % order.length];
+    saveStore();
+    renderModalContent(true);
+  }
+
+  function getThemeLabel(t) {
+    if (t === 'light') return '☀️ 日间';
+    if (t === 'dark') return '🌙 夜间';
+    return '🫧 毛玻璃';
+  }
+
+  function applyImportedStore(rawText) {
+    const parsed = JSON.parse(String(rawText || '{}'));
+    if (!parsed || typeof parsed !== 'object') throw new Error('格式无效');
+    state.store = normalizeStore(parsed);
+    saveStore();
+    mountEntryButtons();
+    state.showPasteImport = false;
+    state.pasteImportText = '';
+    notify('配置备份导入成功（已自动过滤任何非本插件字段）', 'success');
+    renderModalContent(true);
+  }
+
+  function exportBackup() {
+    const safeStore = buildSafeExportStore();
+    const jsonStr = JSON.stringify(safeStore, null, 2);
+    const fileName = `nnpr-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    try {
+      const BlobCtor = WIN.Blob || Blob;
+      const URLApi = WIN.URL || URL;
+      const blob = new BlobCtor([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URLApi.createObjectURL(blob);
+      const a = DOC.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      DOC.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          a.remove();
+          URLApi.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }, 15000);
+      notify('已触发安全导出（仅含插件配置，绝不含 API Key 等隐私）', 'info');
+    } catch (err) {
+      notify(`下载触发失败：${err.message}，请改用「复制备份文本」`, 'warning');
+    }
+  }
+
+  async function copyBackupText() {
+    const jsonStr = JSON.stringify(buildSafeExportStore(), null, 2);
+    const ok = await copyTextToClipboard(jsonStr);
+    notify(
+      ok ? '已复制安全备份文本（仅含子方案与分组，无任何 Key）' : '复制失败，请检查浏览器剪贴板权限',
+      ok ? 'success' : 'error'
+    );
+  }
+
+  function importBackup(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        applyImportedStore(reader.result);
+      } catch (err) {
+        notify(`导入失败：${err.message}`, 'error');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function importBackupFromText() {
+    if (!state.pasteImportText.trim()) {
+      notify('请先粘贴备份文本', 'warning');
+      return;
+    }
+    try {
+      applyImportedStore(state.pasteImportText);
+    } catch (err) {
+      notify(`导入失败，请确认粘贴的是完整 JSON：${err.message}`, 'error');
+    }
+  }
+
+  function ensureModalShell() {
+    let root = DOC.getElementById(ROOT_ID);
+    if (root) return root;
+
+    root = DOC.createElement('div');
+    root.id = ROOT_ID;
+    applyGlassCustomStyle(root);
+    root.innerHTML = `
+      <div class="nnpr-backdrop" id="nnpr-backdrop">
+        <div class="nnpr-modal" role="dialog" aria-modal="true">
+          <div class="nnpr-header" id="nnpr-header"></div>
+          <div id="nnpr-tabs-wrap"></div>
+          <div class="nnpr-body" id="nnpr-body"></div>
+        </div>
+      </div>
+    `;
+    DOC.body.appendChild(root);
+    bindRootDelegatedEvents(root);
+    return root;
+  }
+
+  function renderModalContent(preserveScroll = true) {
+    if (!state.isOpen) return;
+    const root = ensureModalShell();
+    applyGlassCustomStyle(root);
+
+    const bodyEl = root.querySelector('#nnpr-body');
+    const savedScroll = preserveScroll && bodyEl ? bodyEl.scrollTop : 0;
+    const savedInnerScrolls = preserveScroll
+      ? Array.from(root.querySelectorAll('.nnpr-copy-targets')).map((el) => el.scrollTop)
+      : [];
+
+    const headerTitle =
+      state.view === 'home'
+        ? `🧵 ${APP_NAME} <span class="nnpr-ver">v${VERSION}</span>`
+        : state.view === 'settings'
+        ? '入口、毛玻璃与隐私设置'
+        : state.view === 'cross'
+        ? '🧵 跨预设缝合与批量'
+        : escapeHtml(state.currentPreset || '预设详情');
+
+    root.querySelector('#nnpr-header').innerHTML = `
+      <div class="nnpr-header-left">
+        ${
+          state.view !== 'home'
+            ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="back-home">← 主页</button>`
+            : ''
+        }
+        <div class="nnpr-title">${headerTitle}</div>
+      </div>
+      <div class="nnpr-header-actions">
+        <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cycle-theme">${getThemeLabel(
+          state.store.theme
+        )}</button>
+        ${
+          state.view !== 'settings'
+            ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="go-settings">⚙</button>`
+            : ''
+        }
+        <button type="button" class="nnpr-btn nnpr-btn-icon" data-action="close-modal">✕</button>
+      </div>
+    `;
+
+    root.querySelector('#nnpr-tabs-wrap').innerHTML = state.view === 'preset' ? renderPresetTabs() : '';
+
+    bodyEl.innerHTML =
+      state.view === 'home'
+        ? renderHomeView()
+        : state.view === 'settings'
+        ? renderSettingsView()
+        : state.view === 'cross'
+        ? renderCrossView()
+        : renderPresetView();
+
+    bindDynamicInputEvents(root);
+    if (preserveScroll) {
+      bodyEl.scrollTop = savedScroll;
+      if (state.view === 'preset' && state.presetTab === 'prompts') {
+        state.promptsScrollTop = savedScroll;
+      }
+    } else if (state.view === 'preset' && state.presetTab === 'prompts') {
+      bodyEl.scrollTop = state.promptsScrollTop || 0;
+    } else {
+      bodyEl.scrollTop = 0;
+    }
+    if (preserveScroll && savedInnerScrolls.length > 0) {
+      const nextInners = root.querySelectorAll('.nnpr-copy-targets');
+      nextInners.forEach((el, idx) => {
+        if (savedInnerScrolls[idx] != null) el.scrollTop = savedInnerScrolls[idx];
+      });
+    }
+  }
+
+  function renderHomeView() {
+    const q = state.homeSearch.trim().toLowerCase();
+    const hasSearch = q.length > 0;
+
+    const renderRow = (name, favIdx = -1, favTotal = 0) => {
+      const isLoaded = name === state.loadedPresetName;
+      const subCount = (state.store.presets[name]?.subPresets || []).length;
+      return `
+        <div class="nnpr-row-wrap">
+          <div class="nnpr-row">
+            <div class="nnpr-row-main">
+              <span class="nnpr-item-name" data-action="open-preset" data-preset="${escapeHtml(name)}">${escapeHtml(
+        name
+      )}</span>
+              ${isLoaded ? `<span class="nnpr-badge nnpr-badge-green">当前使用</span>` : ''}
+              ${subCount > 0 ? `<span class="nnpr-badge nnpr-badge-muted">${subCount}子方案</span>` : ''}
+            </div>
+            <div class="nnpr-row-actions">
+              ${
+                favIdx >= 0
+                  ? `<button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-fav-up" data-preset="${escapeHtml(
+                      name
+                    )}" ${favIdx === 0 ? 'disabled' : ''} title="收藏上移">↑</button>
+                     <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-fav-down" data-preset="${escapeHtml(
+                       name
+                     )}" ${favIdx >= favTotal - 1 ? 'disabled' : ''} title="收藏下移">↓</button>`
+                  : ''
+              }
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="toggle-fav" data-preset="${escapeHtml(
+                name
+              )}" title="${isFavoritePreset(name) ? '取消收藏' : '加入常用收藏'}">${
+                isFavoritePreset(name) ? '⭐' : '☆'
+              }</button>
+              ${
+                !isLoaded
+                  ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="load-preset" data-preset="${escapeHtml(
+                      name
+                    )}">启用</button>`
+                  : ''
+              }
+              <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="open-preset" data-preset="${escapeHtml(
+                name
+              )}">管理</button>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    if (hasSearch) {
+      const matched = state.allNames.filter((n) => n.toLowerCase().includes(q));
+      const shown = matched.slice(0, state.allPresetsLimit);
+      return `
+        <div class="nnpr-toolbar">
+          <input type="text" class="nnpr-input" id="nnpr-home-search" placeholder="输入预设名称搜索..." value="${escapeHtml(
+            state.homeSearch
+          )}" style="flex:1;" />
+          <button type="button" class="nnpr-btn" data-action="clear-home-search">清空</button>
+        </div>
+        <div class="nnpr-section">
+          <div class="nnpr-section-head" style="cursor:default;">
+            <span>🔍 搜索结果（${matched.length}）</span>
+          </div>
+          <div class="nnpr-section-list">
+            ${
+              shown.length === 0
+                ? `<div class="nnpr-empty">没有找到匹配的预设</div>`
+                : shown.map((n) => renderRow(n)).join('')
+            }
+          </div>
+        </div>
+        ${
+          matched.length > shown.length
+            ? `<button type="button" class="nnpr-btn" style="width:100%;" data-action="load-more-presets">加载更多（剩余 ${
+                matched.length - shown.length
+              } 个）</button>`
+            : ''
+        }
+      `;
+    }
+
+    const favList = (state.store.favorites || []).filter((n) => state.allNames.includes(n));
+    const renderCollapsible = (secKey, title, count, bodyHtml) => {
+      const collapsed = state.homeCollapsed[secKey];
+      return `
+        <div class="nnpr-section">
+          <div class="nnpr-section-head" data-action="toggle-home-sec" data-sec="${secKey}">
+            <span>${collapsed ? '▸' : '▾'} ${title}（${count}）</span>
+            <span class="nnpr-muted" style="font-weight:400;">${collapsed ? '展开' : '收起'}</span>
+          </div>
+          ${collapsed ? '' : `<div class="nnpr-section-list">${bodyHtml}</div>`}
+        </div>
+      `;
+    };
+
+    const shownAll = !state.homeCollapsed.all ? state.allNames.slice(0, state.allPresetsLimit) : [];
+
+    return `
+      <div class="nnpr-toolbar">
+        <input type="text" class="nnpr-input" id="nnpr-home-search" placeholder="搜索预设名（共 ${
+          state.allNames.length
+        } 个）..." value="" style="flex:1;" />
+        <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="go-cross">🧵 跨预设缝合</button>
+        <button type="button" class="nnpr-btn" data-action="home-refresh">刷新</button>
+      </div>
+
+      ${renderCollapsible(
+        'current',
+        '✨ 当前使用中的预设',
+        state.loadedPresetName ? 1 : 0,
+        state.loadedPresetName
+          ? renderRow(state.loadedPresetName)
+          : `<div class="nnpr-empty">未检测到当前加载的预设</div>`
+      )}
+
+      ${renderCollapsible(
+        'favorites',
+        '💖 常用收藏预设',
+        favList.length,
+        favList.length === 0
+          ? `<div class="nnpr-empty">点任意预设右侧的 ☆ 即可加入常用收藏</div>`
+          : favList.map((n, idx) => renderRow(n, idx, favList.length)).join('')
+      )}
+
+      ${renderCollapsible(
+        'all',
+        '📚 全部预设',
+        state.allNames.length,
+        shownAll.length === 0
+          ? `<div class="nnpr-empty">暂无预设</div>`
+          : shownAll.map((n) => renderRow(n)).join('')
+      )}
+
+      ${
+        !state.homeCollapsed.all && state.allNames.length > shownAll.length
+          ? `<button type="button" class="nnpr-btn" style="width:100%;" data-action="load-more-presets">加载更多（剩余 ${
+              state.allNames.length - shownAll.length
+            } 个）</button>`
+          : ''
+      }
+    `;
+  }
+
+  function renderPresetTabs() {
+    return `
+      <div class="nnpr-tabs">
+        <button type="button" class="nnpr-tab ${state.presetTab === 'subpresets' ? 'active' : ''}" data-action="preset-tab" data-tab="subpresets">绑定子预设</button>
+        <button type="button" class="nnpr-tab ${state.presetTab === 'prompts' ? 'active' : ''}" data-action="preset-tab" data-tab="prompts">条目与分组 (${state.prompts.length})</button>
+        <button type="button" class="nnpr-tab ${state.presetTab === 'replace' ? 'active' : ''}" data-action="preset-tab" data-tab="replace">编辑与快替</button>
+      </div>
+    `;
+  }
+
+  function renderPresetView() {
+    if (state.loading) return `<div class="nnpr-empty">正在读取预设条目...</div>`;
+    if (state.presetTab === 'subpresets') return renderSubPresetsTab();
+    if (state.presetTab === 'prompts') return renderPromptsTab();
+    return renderReplaceTab();
+  }
+
+  function isSubCurrentlyMasked(sub) {
+    const mode = state.store.presetMaskMode || 'none';
+    if (mode !== 'none') return !state.revealedSubIds.has(sub.id);
+    return Boolean(sub.masked);
+  }
+
+  function renderMaskedSubName(sub, idx) {
+    const rawName = String(sub?.name || '未命名子方案');
+    const mode = state.store.presetMaskMode || 'none';
+    const masked = isSubCurrentlyMasked(sub);
+    if (!masked) return escapeHtml(rawName);
+    const effMode = mode !== 'none' ? mode : 'blur';
+    if (effMode === 'blur') return `<span class="nnpr-mask-blur">${escapeHtml(rawName)}</span>`;
+    if (effMode === 'first') {
+      const chars = Array.from(rawName.trim());
+      if (chars.length <= 1) return escapeHtml('•••');
+      const stars = '*'.repeat(Math.min(5, Math.max(2, chars.length - 1)));
+      return `${escapeHtml(chars[0])}${stars}`;
+    }
+    return idx >= 0 ? `🔒 隐私方案 #${idx + 1}` : '🔒 ••••••';
+  }
+
+  function renderBindLabelHtml(bind, subs) {
+    if (!bind) return '';
+    if (bind.subId) {
+      const sIdx = subs.findIndex((s) => s.id === bind.subId);
+      if (sIdx >= 0) return `子方案：${renderMaskedSubName(subs[sIdx], sIdx)}`;
+    }
+    return escapeHtml(bind.label || '已保存');
+  }
+
+  function renderSubPresetsTab() {
+    const pData = getPresetStoreData(state.currentPreset);
+    const lockedSet = new Set(pData.lockedIds);
+    const defaultUnknown = state.store.subPresetUnknownRule === 'keep' ? 'keep' : 'off';
+
+    if (state.editingSubPreset) {
+      const draft = state.editingSubPreset;
+      const q = state.subEntrySearch.trim().toLowerCase();
+      const filtered = state.prompts.filter((p) => !q || (p.name || '').toLowerCase().includes(q));
+
+      return `
+        <div class="nnpr-card">
+          <div class="nnpr-toolbar" style="justify-content:space-between;">
+            <strong>${draft.isNew ? '新建子预设方案' : '编辑子预设方案'}</strong>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="sub-cancel">取消</button>
+              <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="sub-save">保存</button>
+            </div>
+          </div>
+          <input type="text" class="nnpr-input" id="nnpr-sub-name" placeholder="方案名称（如：日常文风 / 剧情模式 / 精简版）" value="${escapeHtml(
+            draft.name
+          )}" />
+          <div class="nnpr-muted">通用破限/核心条目选 <b>不管</b>，切换方案时不会动它（也不会动温度/Top P 等采样参数）。</div>
+          <div class="nnpr-toolbar">
+            <input type="text" class="nnpr-input" id="nnpr-sub-entry-search" placeholder="筛选条目..." value="${escapeHtml(
+              state.subEntrySearch
+            )}" style="flex:1;" />
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="sub-all" data-val="keep">全不管</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="sub-all" data-val="on">全开</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="sub-all" data-val="off">全关</button>
+          </div>
+        </div>
+        <div class="nnpr-section">
+          <div class="nnpr-section-list">
+            ${
+              filtered.length === 0
+                ? `<div class="nnpr-empty">没有匹配的条目</div>`
+                : filtered
+                    .map((p) => {
+                      const pid = getPromptId(p);
+                      const rule = draft.rules[pid] || defaultUnknown;
+                      const isLocked = lockedSet.has(pid);
+                      return `
+                        <div class="nnpr-row-wrap">
+                          <div class="nnpr-row">
+                            <div class="nnpr-row-main">
+                              <span class="nnpr-item-name" style="cursor:default;">${
+                                isLocked ? '🔒 ' : ''
+                              }${escapeHtml(p.name || pid)}</span>
+                            </div>
+                            <div class="nnpr-tri-group">
+                              <button type="button" class="nnpr-tri-btn ${
+                                rule === 'on' ? 'active-on' : ''
+                              }" data-action="set-rule" data-id="${escapeHtml(pid)}" data-rule="on">开</button>
+                              <button type="button" class="nnpr-tri-btn ${
+                                rule === 'off' ? 'active-off' : ''
+                              }" data-action="set-rule" data-id="${escapeHtml(pid)}" data-rule="off">关</button>
+                              <button type="button" class="nnpr-tri-btn ${
+                                rule === 'keep' ? 'active-keep' : ''
+                              }" data-action="set-rule" data-id="${escapeHtml(pid)}" data-rule="keep">不管</button>
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    const subs = pData.subPresets;
+    const chatInfo = getCurrentChatContextInfo();
+    const curChatBind = chatInfo.chatKey ? pData.chatBindings[chatInfo.chatKey] : null;
+    const curCharBind = chatInfo.charKey ? pData.charBindings[chatInfo.charKey] : null;
+    const lastSnap = pData.lastChatSnapshot;
+    const lastSnapEntries =
+      lastSnap && Array.isArray(lastSnap.enabledIds)
+        ? state.prompts.filter((p) => lastSnap.enabledIds.includes(getPromptId(p)))
+        : [];
+
+    return `
+      <div class="nnpr-toolbar">
+        <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="sub-snapshot">📸 按当前开关新建</button>
+        <button type="button" class="nnpr-btn" data-action="sub-new">＋ 空白子方案</button>
+        <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="toggle-sub-unknown-rule" title="新增条目未记录在旧方案里时，切换方案的默认处理方式（加🔒锁定的不受影响）">新条目默认：${
+          defaultUnknown === 'off' ? '关' : '不管'
+        }</button>
+      </div>
+
+      ${
+        chatInfo.chatKey || chatInfo.charKey
+          ? `<div class="nnpr-card">
+              <div class="nnpr-muted"><b>📌 聊天 / 角色快捷绑定</b>（仅作记录与手动一键恢复，不自动改动开关与参数）</div>
+              <div class="nnpr-toolbar">
+                ${
+                  chatInfo.chatKey
+                    ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="bind-cur-chat">💬 保存当前开关到本聊天</button>`
+                    : ''
+                }
+                ${
+                  chatInfo.charKey
+                    ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="bind-cur-char">🎭 保存当前开关到「${escapeHtml(
+                        chatInfo.charName
+                      )}」</button>`
+                    : ''
+                }
+              </div>
+              ${
+                curChatBind
+                  ? `<div class="nnpr-row" style="padding:4px 0;">
+                      <span class="nnpr-muted">💬 本聊天已绑：<b>${renderBindLabelHtml(curChatBind, subs)}</b></span>
+                      <div style="display:flex; gap:5px;">
+                        <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="restore-chat-bind">⚡ 恢复</button>
+                        <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="unbind-chat">解绑</button>
+                      </div>
+                    </div>`
+                  : ''
+              }
+              ${
+                curCharBind
+                  ? `<div class="nnpr-row" style="padding:4px 0;">
+                      <span class="nnpr-muted">🎭 角色「${escapeHtml(chatInfo.charName)}」已绑：<b>${renderBindLabelHtml(
+                        curCharBind,
+                        subs
+                      )}</b></span>
+                      <div style="display:flex; gap:5px;">
+                        <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="restore-char-bind">⚡ 恢复</button>
+                        <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="unbind-char">解绑</button>
+                      </div>
+                    </div>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      ${
+        lastSnap
+          ? `<div class="nnpr-section">
+              <div class="nnpr-section-head" data-action="toggle-last-chat-entries">
+                <span>${state.showLastChatEntries ? '▾' : '▸'} 🕒 上次聊天开启的条目（${lastSnapEntries.length} 条${
+                  lastSnap.charName ? ` · ${escapeHtml(lastSnap.charName)}` : ''
+                }）</span>
+                <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="restore-last-chat">↩️ 恢复上次</button>
+              </div>
+              ${
+                state.showLastChatEntries
+                  ? `<div class="nnpr-preset-preview">
+                      ${
+                        lastSnapEntries.length === 0
+                          ? `<span class="nnpr-muted">上次聊天该预设未开启任何条目</span>`
+                          : lastSnapEntries
+                              .map(
+                                (p) =>
+                                  `<span class="nnpr-badge ${p.enabled ? 'nnpr-badge-green' : 'nnpr-badge-muted'}">${
+                                    p.enabled ? '✓ ' : ''
+                                  }${escapeHtml(p.name || getPromptId(p))}</span>`
+                              )
+                              .join('')
+                      }
+                    </div>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      <div class="nnpr-muted">已锁定 <b>${pData.lockedIds.length}</b> 条常驻条目（点方案名展开即可看当前状态：🔴缺失 / 🔵多出 / 🟢对齐）。</div>
+      ${
+        subs.length === 0
+          ? `<div class="nnpr-card"><div class="nnpr-empty">还没有给这个预设绑定子方案，点上方按钮一键保存当前条目开关状态。</div></div>`
+          : `<div class="nnpr-section"><div class="nnpr-section-list">
+              ${subs
+                .map((s, idx) => {
+                  const rules = s.rules || {};
+                  const vals = Object.values(rules);
+                  const onCount = vals.filter((v) => v === 'on').length;
+                  const offCount = vals.filter((v) => v === 'off').length;
+                  const isExp = state.expandedSubIds.has(s.id);
+                  const aligned = [];
+                  const missing = [];
+                  const extra = [];
+                  for (const p of state.prompts) {
+                    const pid = getPromptId(p);
+                    const r = rules[pid] || defaultUnknown;
+                    if (r === 'on') {
+                      if (p.enabled) aligned.push(p);
+                      else missing.push(p);
+                    } else if (r === 'off') {
+                      if (p.enabled && !lockedSet.has(pid)) extra.push(p);
+                    }
+                  }
+                  const isExact = missing.length === 0 && extra.length === 0 && (onCount + offCount > 0 || defaultUnknown === 'off');
+                  const isMasked = isSubCurrentlyMasked(s);
+                  const globalMaskOn = (state.store.presetMaskMode || 'none') !== 'none';
+
+                  return `
+                    <div class="nnpr-row-wrap">
+                      <div class="nnpr-row">
+                        <div class="nnpr-row-main" data-action="toggle-sub-preview" data-id="${escapeHtml(
+                          s.id
+                        )}" style="cursor:pointer;" title="点击展开对比当前开启条目">
+                          <span class="nnpr-item-name">${isExp ? '▾' : '▸'} ${renderMaskedSubName(s, idx)}</span>
+                          <button type="button" class="nnpr-eye-btn" data-action="toggle-sub-eye" data-id="${escapeHtml(
+                            s.id
+                          )}" title="${
+                            globalMaskOn
+                              ? isMasked
+                                ? '点击临时查看真实名称'
+                                : '点击重新遮罩'
+                              : isMasked
+                                ? '点击取消单独遮罩'
+                                : '点击单独打码此方案'
+                          }">${isMasked ? '👁️' : globalMaskOn ? '🙈' : '👁️'}</button>
+                          <span class="nnpr-badge nnpr-badge-green">开 ${onCount}</span>
+                          ${
+                            isExact
+                              ? `<span class="nnpr-badge nnpr-badge-green">✓ 吻合</span>`
+                              : `${missing.length > 0 ? `<span class="nnpr-badge nnpr-badge-red">缺 ${missing.length}</span>` : ''}${
+                                  extra.length > 0 ? `<span class="nnpr-badge nnpr-badge-blue">多 ${extra.length}</span>` : ''
+                                }`
+                          }
+                        </div>
+                        <div class="nnpr-row-actions">
+                          <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="apply-sub" data-id="${escapeHtml(
+                            s.id
+                          )}">应用</button>
+                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="edit-sub" data-id="${escapeHtml(
+                            s.id
+                          )}">编辑</button>
+                          <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-sub-up" data-id="${escapeHtml(
+                            s.id
+                          )}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                          <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-sub-down" data-id="${escapeHtml(
+                            s.id
+                          )}" ${idx === subs.length - 1 ? 'disabled' : ''}>↓</button>
+                          <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="del-sub" data-id="${escapeHtml(
+                            s.id
+                          )}">删</button>
+                        </div>
+                      </div>
+                      ${
+                        isExp
+                          ? `<div class="nnpr-preset-preview" style="flex-direction:column; gap:6px;">
+                              <div style="display:flex; flex-wrap:wrap; gap:5px;">
+                                ${missing
+                                  .map(
+                                    (p) =>
+                                      `<span class="nnpr-badge nnpr-badge-red" title="方案要求开启，但当前未开">缺 · ${escapeHtml(
+                                        p.name || getPromptId(p)
+                                      )}</span>`
+                                  )
+                                  .join('')}
+                                ${extra
+                                  .map(
+                                    (p) =>
+                                      `<span class="nnpr-badge nnpr-badge-blue" title="当前已开，但方案要求关闭">多 · ${escapeHtml(
+                                        p.name || getPromptId(p)
+                                      )}</span>`
+                                  )
+                                  .join('')}
+                                ${aligned
+                                  .map(
+                                    (p) =>
+                                      `<span class="nnpr-badge nnpr-badge-green" title="与方案一致已开启">✓ ${escapeHtml(
+                                        p.name || getPromptId(p)
+                                      )}</span>`
+                                  )
+                                  .join('')}
+                                ${
+                                  missing.length === 0 && extra.length === 0 && aligned.length === 0
+                                    ? `<span class="nnpr-muted">此方案未指定开启条目（仅关闭 ${offCount} 条）</span>`
+                                    : ''
+                                }
+                              </div>
+                              ${
+                                chatInfo.chatKey || chatInfo.charKey
+                                  ? `<div class="nnpr-toolbar">
+                                      ${
+                                        chatInfo.chatKey
+                                          ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="bind-sub-chat" data-id="${escapeHtml(
+                                              s.id
+                                            )}">💬 绑定到本聊天</button>`
+                                          : ''
+                                      }
+                                      ${
+                                        chatInfo.charKey
+                                          ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="bind-sub-char" data-id="${escapeHtml(
+                                              s.id
+                                            )}">🎭 绑定到当前角色</button>`
+                                          : ''
+                                      }
+                                    </div>`
+                                  : ''
+                              }
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div></div>`
+      }
+    `;
+  }
+
+  function renderPromptInlinePreview(p) {
+    const pid = getPromptId(p);
+    if (isPlaceholderPrompt(p)) {
+      return `
+        <div class="nnpr-inline-drawer">
+          <div class="nnpr-muted">📌 这是酒馆内置占位符（<code>${escapeHtml(pid)}</code>），用于决定角色卡/世界书/聊天记录在提示词中的插入位置，无正文可编辑。</div>
+        </div>
+      `;
+    }
+    const dKey = `${state.currentPreset}:${pid}`;
+    const curText =
+      dKey in state.inlinePreviewDrafts
+        ? state.inlinePreviewDrafts[dKey]
+        : state.unsavedDrafts[dKey]?.content ?? p.content ?? '';
+    const isDirty = curText !== (p.content || '');
+    return `
+      <div class="nnpr-inline-drawer" style="display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="nnpr-muted" data-preview-info="${escapeHtml(pid)}">📝 快速预览与修改 · 约 ${curText.length} 字 / ~${estimateTokens(
+      curText
+    )} tokens${isDirty ? ' · 未保存' : ''}</span>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="inline-preview-save" data-id="${escapeHtml(
+              pid
+            )}">💾 保存</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="jump-edit" data-id="${escapeHtml(
+              pid
+            )}">✏️ 精修</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="toggle-prompt-preview" data-id="${escapeHtml(
+              pid
+            )}">收起</button>
+          </div>
+        </div>
+        <textarea class="nnpr-textarea nnpr-inline-preview-ta" data-id="${escapeHtml(
+          pid
+        )}" style="min-height:130px; font-size:12.5px;" placeholder="编辑提示词正文...">${escapeHtml(curText)}</textarea>
+      </div>
+    `;
+  }
+
+  function renderPromptInlineSettings(p) {
+    const pid = getPromptId(p);
+    if (isPlaceholderPrompt(p)) {
+      return `<div class="nnpr-entry-settings"><span class="nnpr-muted">系统占位条目只支持调整开关与上下排序。</span></div>`;
+    }
+    const role = getPromptRole(p);
+    const pos = getPromptPositionInfo(p);
+    const isInChat = pos.type === 'in_chat';
+    return `
+      <div class="nnpr-entry-settings">
+        <div class="nnpr-settings-grid">
+          <select class="nnpr-select nnpr-set-role" data-id="${escapeHtml(pid)}">
+            <option value="system" ${role === 'system' ? 'selected' : ''}>⚙️ System</option>
+            <option value="user" ${role === 'user' ? 'selected' : ''}>👤 User</option>
+            <option value="assistant" ${role === 'assistant' ? 'selected' : ''}>🤖 Assistant</option>
+          </select>
+          <select class="nnpr-select nnpr-set-postype" data-id="${escapeHtml(pid)}">
+            <option value="relative" ${!isInChat ? 'selected' : ''}>相对位置</option>
+            <option value="in_chat" ${isInChat ? 'selected' : ''}>聊天内插入 (@D)</option>
+          </select>
+          <input type="number" class="nnpr-input nnpr-set-depth" data-id="${escapeHtml(pid)}" value="${pos.depth}" placeholder="深度" style="width:68px; ${
+      isInChat ? '' : 'display:none;'
+    }" />
+          <input type="number" class="nnpr-input nnpr-set-order" data-id="${escapeHtml(pid)}" value="${pos.order}" placeholder="顺序" style="width:70px; ${
+      isInChat ? '' : 'display:none;'
+    }" />
+        </div>
+        <div class="nnpr-muted">ID: <code>${escapeHtml(pid)}</code></div>
+      </div>
+    `;
+  }
+
+  function renderSnippetBar(targetId = 'nnpr-single-textarea') {
+    const items = [
+      ['dash', '- ␣'],
+      ['bold', '**'],
+      ['italic', '*'],
+      ['user', '{{user}}'],
+      ['char', '{{char}}'],
+      ['h1', '# ␣'],
+      ['h2', '## ␣'],
+      ['h3', '### ␣'],
+      ['angle', '&lt;&gt;'],
+      ['tagend', '&lt;/&gt;'],
+      ['tagpair', '&lt;&gt;&lt;/&gt;'],
+      ['quote', '""'],
+      ['bracket', '[]'],
+      ['brace', '{{}}'],
+      ['icode', '``'],
+      ['hr', '---'],
+    ];
+    return `
+      <div class="nnpr-charbar">
+        ${items
+          .map(
+            ([key, label]) =>
+              `<button type="button" class="nnpr-char-btn" data-action="insert-snippet" data-snippet="${key}" data-target="${targetId}">${label}</button>`
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function renderNewPromptCard() {
+    const d = state.creatingPrompt;
+    if (!d) return '';
+    const isInChat = d.posType === 'in_chat';
+    return `
+      <div class="nnpr-card">
+        <div class="nnpr-toolbar" style="justify-content:space-between;">
+          <strong>✨ 新建提示词条目</strong>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="new-prompt-cancel">取消</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="new-prompt-submit">💾 确认创建</button>
+          </div>
+        </div>
+        <div class="nnpr-pills">
+          <button type="button" class="nnpr-pill" data-action="new-prompt-tpl" data-tpl="blank">空白条目</button>
+          <button type="button" class="nnpr-pill" data-action="new-prompt-tpl" data-tpl="style">✍️ 文风模块</button>
+          <button type="button" class="nnpr-pill" data-action="new-prompt-tpl" data-tpl="depth">📌 @D 深度插入</button>
+        </div>
+        <input type="text" class="nnpr-input" id="nnpr-new-prompt-name" placeholder="条目标题（如：文风补丁 / 视角控制）" value="${escapeHtml(
+          d.name
+        )}" />
+        <div class="nnpr-settings-grid">
+          <select class="nnpr-select" id="nnpr-new-prompt-role">
+            <option value="system" ${d.role === 'system' ? 'selected' : ''}>⚙️ System</option>
+            <option value="user" ${d.role === 'user' ? 'selected' : ''}>👤 User</option>
+            <option value="assistant" ${d.role === 'assistant' ? 'selected' : ''}>🤖 Assistant</option>
+          </select>
+          <select class="nnpr-select" id="nnpr-new-prompt-postype">
+            <option value="relative" ${!isInChat ? 'selected' : ''}>相对位置</option>
+            <option value="in_chat" ${isInChat ? 'selected' : ''}>聊天内 (@D)</option>
+          </select>
+          <input type="number" class="nnpr-input" id="nnpr-new-prompt-depth" value="${d.depth}" placeholder="深度" style="width:66px; ${
+      isInChat ? '' : 'display:none;'
+    }" />
+          <input type="number" class="nnpr-input" id="nnpr-new-prompt-order" value="${d.order}" placeholder="顺序" style="width:68px; ${
+      isInChat ? '' : 'display:none;'
+    }" />
+          <select class="nnpr-select" id="nnpr-new-prompt-insert">
+            <option value="bottom" ${d.insertAt === 'bottom' ? 'selected' : ''}>加到末尾</option>
+            <option value="top" ${d.insertAt === 'top' ? 'selected' : ''}>加到顶部</option>
+          </select>
+          ${
+            (getPresetStoreData(state.currentPreset).folders || []).length > 0
+              ? `<select class="nnpr-select" id="nnpr-new-prompt-folder">
+                  <option value="">不进文件夹</option>
+                  ${getPresetStoreData(state.currentPreset)
+                    .folders.map(
+                      (f) =>
+                        `<option value="${escapeHtml(f.id)}" ${d.folderId === f.id ? 'selected' : ''}>📁 ${escapeHtml(
+                          f.name
+                        )}</option>`
+                    )
+                    .join('')}
+                </select>`
+              : ''
+          }
+        </div>
+        ${renderSnippetBar('nnpr-new-prompt-content')}
+        <textarea class="nnpr-textarea" id="nnpr-new-prompt-content" style="min-height:150px;" placeholder="输入新条目的正文内容...">${escapeHtml(
+          d.content
+        )}</textarea>
+      </div>
+    `;
+  }
+
+  function renderPromptCopyPanel(p) {
+    const pid = getPromptId(p);
+    const q = state.copyTargetSearch.trim().toLowerCase();
+    const candidates = state.allNames.filter((n) => !q || n.toLowerCase().includes(q)).slice(0, 50);
+    const selectedCount = state.copyTargetPresets.size;
+
+    return `
+      <div class="nnpr-entry-settings">
+        <div class="nnpr-toolbar" style="justify-content:space-between;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            ${
+              !isProtectedPrompt(p)
+                ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="dup-below" data-id="${escapeHtml(
+                    pid
+                  )}">📄 复制到本条下方</button>`
+                : ''
+            }
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="copy-text-full" data-id="${escapeHtml(
+              pid
+            )}">📋 复制标题+正文</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="copy-text-only" data-id="${escapeHtml(
+              pid
+            )}">📝 仅复制正文</button>
+          </div>
+          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="close-copy-panel">收起</button>
+        </div>
+        ${
+          isProtectedPrompt(p)
+            ? `<div class="nnpr-muted">系统/占位条目请到「跨预设缝合」里覆盖同步，不支持重复复制。</div>`
+            : `<div class="nnpr-muted">按相对顺序缝合复制到其他预设（已选 <b>${selectedCount}</b> 个）：</div>
+              <input type="text" class="nnpr-input" id="nnpr-copy-target-search" placeholder="搜索目标预设..." value="${escapeHtml(
+                state.copyTargetSearch
+              )}" />
+              <div class="nnpr-copy-targets">
+                ${
+                  candidates.length === 0
+                    ? `<div class="nnpr-empty" style="padding:12px;">没有匹配的预设</div>`
+                    : candidates
+                        .map((pName) => {
+                          const isSel = state.copyTargetPresets.has(pName);
+                          return `
+                            <div class="nnpr-copy-target-item ${isSel ? 'selected' : ''}" data-action="toggle-copy-target" data-preset="${escapeHtml(
+                            pName
+                          )}">
+                              <span>${isSel ? '☑' : '☐'}</span>
+                              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                                pName
+                              )}</span>
+                            </div>
+                          `;
+                        })
+                        .join('')
+                }
+              </div>
+              <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" style="width:100%;" data-action="confirm-copy-presets" data-id="${escapeHtml(
+                pid
+              )}" ${selectedCount === 0 ? 'disabled' : ''}>确认按相对顺序复制到选中的 ${selectedCount} 个预设</button>`
+        }
+      </div>
+    `;
+  }
+
+  function renderFolderEditorCard() {
+    const draft = state.editingFolder;
+    if (!draft) return '';
+    const pData = getPresetStoreData(state.currentPreset);
+    const otherFolderMap = new Map();
+    pData.folders.forEach((f) => {
+      if (f.id === draft.id) return;
+      (f.ids || []).forEach((id) => otherFolderMap.set(id, f.name));
+    });
+
+    const q = state.folderPromptSearch.trim().toLowerCase();
+    const list = state.prompts.filter((p) => !q || (p.name || '').toLowerCase().includes(q));
+
+    return `
+      <div class="nnpr-card">
+        <div class="nnpr-toolbar" style="justify-content:space-between;">
+          <strong>${draft.isNew ? '📁 新建文件夹分组' : '📁 编辑文件夹分组'}</strong>
+          <div style="display:flex; gap:6px;">
+            ${
+              !draft.isNew
+                ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="folder-del" data-id="${escapeHtml(
+                    draft.id
+                  )}">解散</button>`
+                : ''
+            }
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="folder-cancel">取消</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="folder-save">💾 保存</button>
+          </div>
+        </div>
+        <input type="text" class="nnpr-input" id="nnpr-folder-name" placeholder="文件夹名称（如：文风 / 破限 / 视角 / 剧情增强）" value="${escapeHtml(
+          draft.name
+        )}" />
+        <label class="nnpr-rec-item" data-action="folder-toggle-exclusive">
+          <div class="nnpr-switch ${draft.exclusive ? 'on' : ''}"></div>
+          <span>单选模式（多选一：组内开一条自动关闭其他条）</span>
+        </label>
+        <div class="nnpr-muted">勾选要放入此文件夹的条目（已选 <b>${draft.ids.size}</b> 条）：</div>
+        <input type="text" class="nnpr-input" id="nnpr-folder-prompt-search" placeholder="筛选条目..." value="${escapeHtml(
+          state.folderPromptSearch
+        )}" />
+        <div class="nnpr-copy-targets" style="max-height:210px;">
+          ${
+            list.length === 0
+              ? `<div class="nnpr-empty" style="padding:12px;">没有匹配的条目</div>`
+              : list
+                  .map((p) => {
+                    const pid = getPromptId(p);
+                    const isSel = draft.ids.has(pid);
+                    const otherName = otherFolderMap.get(pid);
+                    return `
+                      <div class="nnpr-copy-target-item ${isSel ? 'selected' : ''}" data-action="folder-toggle-id" data-id="${escapeHtml(
+                      pid
+                    )}">
+                        <span>${isSel ? '☑' : '☐'}</span>
+                        <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                          p.name || pid
+                        )}</span>
+                        ${
+                          otherName
+                            ? `<span class="nnpr-badge nnpr-badge-muted">原在:${escapeHtml(otherName)}</span>`
+                            : ''
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPromptsTab() {
+    const pData = getPresetStoreData(state.currentPreset);
+    const lockedSet = new Set(pData.lockedIds);
+    const q = state.promptSearch.trim().toLowerCase();
+    const baibaiInfo = detectBaiBaiPresetGroups(state.currentPreset, state.prompts);
+
+    const filtered = state.prompts.filter((p) => {
+      const pid = getPromptId(p);
+      if (state.promptFilter === 'on' && !p.enabled) return false;
+      if (state.promptFilter === 'off' && p.enabled) return false;
+      if (state.promptFilter === 'locked' && !lockedSet.has(pid)) return false;
+      if (state.promptFilter === 'in_chat' && getPromptPositionInfo(p).type !== 'in_chat') return false;
+      if (state.promptFilter === 'system' && !isProtectedPrompt(p)) return false;
+      if (q && !(p.name || '').toLowerCase().includes(q) && !(p.content || '').toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+
+    const stats = getPresetTokenStats(state.prompts);
+    const selCount = state.batchSelectedIds.size;
+
+    const renderBatchBar = () => {
+      const bq = state.batchCopySearch.trim().toLowerCase();
+      const bCandidates = state.allNames.filter((n) => !bq || n.toLowerCase().includes(bq)).slice(0, 50);
+      const bTargetCount = state.batchCopyTargets.size;
+      return `
+        <div class="nnpr-card nnpr-batch-sticky">
+          <div class="nnpr-toolbar" style="justify-content:space-between;">
+            <span>已选 <b>${selCount}</b> 条</span>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-select-all">全选当前</button>
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-select-none">取消全选</button>
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="toggle-batch-mode">退出批量</button>
+            </div>
+          </div>
+          <div class="nnpr-toolbar">
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-op" data-op="on" ${selCount === 0 ? 'disabled' : ''}>批量开</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-op" data-op="off" ${selCount === 0 ? 'disabled' : ''}>批量关</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-op" data-op="system" ${selCount === 0 ? 'disabled' : ''}>⚙️ Sys</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="batch-op" data-op="user" ${selCount === 0 ? 'disabled' : ''}>👤 User</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm ${state.batchCopyOpen ? 'nnpr-btn-primary' : ''}" data-action="toggle-batch-copy" ${selCount === 0 ? 'disabled' : ''}>缝合到其他预设</button>
+            <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="batch-delete" ${selCount === 0 ? 'disabled' : ''}>批量删除</button>
+          </div>
+          <div class="nnpr-toolbar">
+            <button type="button" class="nnpr-btn nnpr-btn-sm ${state.batchNewFolderOpen ? 'nnpr-btn-primary' : ''}" data-action="toggle-batch-new-folder" ${
+              selCount === 0 ? 'disabled' : ''
+            }>📁+ 选中直接新建文件夹</button>
+            ${
+              (pData.folders || []).length > 0
+                ? `<select class="nnpr-select" id="nnpr-batch-folder-sel" style="flex:1; min-width:120px; padding:5px 8px; font-size:12px;">
+                    <option value="">移入已有文件夹...</option>
+                    ${pData.folders
+                      .map(
+                        (f) =>
+                          `<option value="${escapeHtml(f.id)}" ${state.batchMoveFolderId === f.id ? 'selected' : ''}>📁 ${escapeHtml(
+                            f.name
+                          )}</option>`
+                      )
+                      .join('')}
+                    <option value="__none__" ${state.batchMoveFolderId === '__none__' ? 'selected' : ''}>📄 移出文件夹</option>
+                  </select>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="batch-move-folder" ${
+                    selCount === 0 || !state.batchMoveFolderId ? 'disabled' : ''
+                  }>移入</button>`
+                : ''
+            }
+          </div>
+          ${
+            state.batchNewFolderOpen
+              ? `<div style="display:flex; flex-direction:column; gap:6px; border-top:1px dashed var(--nn-border); padding-top:8px;">
+                  <input type="text" class="nnpr-input" id="nnpr-batch-new-folder-name" placeholder="输入新文件夹名称（如：文风 / 破限）..." value="${escapeHtml(
+                    state.batchNewFolderName
+                  )}" />
+                  <div class="nnpr-toolbar" style="justify-content:space-between;">
+                    <label class="nnpr-rec-item" data-action="toggle-batch-new-folder-exc">
+                      <div class="nnpr-switch ${state.batchNewFolderExclusive ? 'on' : ''}"></div>
+                      <span>单选互斥（多选一）</span>
+                    </label>
+                    <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="confirm-batch-new-folder">✅ 创建并放入 ${selCount} 条</button>
+                  </div>
+                </div>`
+              : ''
+          }
+          ${
+            state.batchCopyOpen
+              ? `<div style="display:flex; flex-direction:column; gap:6px; border-top:1px dashed var(--nn-border); padding-top:8px;">
+                  <div class="nnpr-muted">选择要按相对顺序缝合复制到的目标预设（已选 <b>${bTargetCount}</b> 个）：</div>
+                  <input type="text" class="nnpr-input" id="nnpr-batch-copy-search" placeholder="搜索目标预设..." value="${escapeHtml(
+                    state.batchCopySearch
+                  )}" />
+                  <div class="nnpr-copy-targets">
+                    ${
+                      bCandidates.length === 0
+                        ? `<div class="nnpr-empty" style="padding:10px;">没有匹配的预设</div>`
+                        : bCandidates
+                            .map((pName) => {
+                              const isSel = state.batchCopyTargets.has(pName);
+                              return `
+                                <div class="nnpr-copy-target-item ${isSel ? 'selected' : ''}" data-action="toggle-batch-copy-target" data-preset="${escapeHtml(
+                                pName
+                              )}">
+                                  <span>${isSel ? '☑' : '☐'}</span>
+                                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                                    pName
+                                  )}</span>
+                                </div>
+                              `;
+                            })
+                            .join('')
+                    }
+                  </div>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" style="width:100%;" data-action="confirm-batch-copy" ${
+                    bTargetCount === 0 ? 'disabled' : ''
+                  }>确认将 ${selCount} 条复制到选中的 ${bTargetCount} 个预设</button>
+                </div>`
+              : ''
+          }
+        </div>
+      `;
+    };
+
+    const renderPromptRow = (p) => {
+      const pid = getPromptId(p);
+      const realIdx = state.prompts.findIndex((item) => getPromptId(item) === pid);
+      const roleInfo = getRoleBadgeInfo(p);
+      const isLocked = lockedSet.has(pid);
+      const isSettingsOpen = state.expandedSettingsIds.has(pid);
+      const isPreviewOpen = state.expandedPreviewIds.has(pid);
+      const isCopyOpen = state.copyPanelId === pid;
+      const tokens = estimateTokens(p.content || '');
+      const isChecked = state.batchSelectedIds.has(pid);
+      const isStarredInBaiBai = baibaiInfo.favorites.has(pid);
+      const posTag = getPosBadgeText(p);
+
+      if (state.batchSelectMode) {
+        return `
+          <div class="nnpr-row-wrap">
+            <div class="nnpr-row" data-action="toggle-batch-id" data-id="${escapeHtml(pid)}" style="cursor:pointer; ${
+          isChecked ? 'background: var(--nn-accent-soft);' : ''
+        }">
+              <div class="nnpr-row-main">
+                <span style="font-size:15px;">${isChecked ? '☑' : '☐'}</span>
+                <span class="nnpr-badge ${p.enabled ? 'nnpr-badge-green' : 'nnpr-badge-muted'}">${
+          p.enabled ? '开' : '关'
+        }</span>
+                <span class="nnpr-item-name">${isStarredInBaiBai ? '⭐ ' : ''}${escapeHtml(p.name || pid)}</span>
+                <span class="nnpr-badge ${roleInfo.cls}">${roleInfo.icon}</span>
+                <span class="nnpr-badge nnpr-badge-muted">~${tokens}t</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="nnpr-row-wrap">
+          <div class="nnpr-row">
+            <div class="nnpr-row-main">
+              <div class="nnpr-switch ${p.enabled ? 'on' : ''}" data-action="toggle-prompt" data-id="${escapeHtml(
+        pid
+      )}"></div>
+              <span class="nnpr-item-name" data-action="toggle-prompt-preview" data-id="${escapeHtml(
+                pid
+              )}" title="点击展开预览与快速修改">${isPreviewOpen ? '▾ ' : ''}${isStarredInBaiBai ? '⭐ ' : ''}${escapeHtml(
+        p.name || pid
+      )}</span>
+              <span class="nnpr-badge ${isPlaceholderPrompt(p) ? '' : 'nnpr-badge-clickable'} ${roleInfo.cls}" ${
+        isPlaceholderPrompt(p) ? '' : `data-action="cycle-role" data-id="${escapeHtml(pid)}"`
+      } title="${isPlaceholderPrompt(p) ? '系统占位条' : '点击切换角色'}">${roleInfo.icon} ${roleInfo.label}</span>
+              ${posTag !== '相对' ? `<span class="nnpr-badge nnpr-badge-muted">${escapeHtml(posTag)}</span>` : ''}
+              ${tokens > 0 ? `<span class="nnpr-badge nnpr-badge-muted">~${tokens}t</span>` : ''}
+            </div>
+            <div class="nnpr-row-actions">
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm ${
+                isSettingsOpen ? 'nnpr-btn-primary' : ''
+              }" data-action="toggle-prompt-settings" data-id="${escapeHtml(pid)}" title="角色与深度设置">⚙</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm ${
+                isLocked ? 'nnpr-btn-primary' : ''
+              }" data-action="toggle-lock" data-id="${escapeHtml(pid)}" title="常驻锁定">${
+        isLocked ? '🔒' : '🔓'
+      }</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-prompt-top" data-id="${escapeHtml(
+                pid
+              )}" ${realIdx <= 0 ? 'disabled' : ''} title="一键置顶">⤒</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-prompt-up" data-id="${escapeHtml(
+                pid
+              )}" ${realIdx <= 0 ? 'disabled' : ''} title="上移">↑</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-prompt-down" data-id="${escapeHtml(
+                pid
+              )}" ${realIdx >= state.prompts.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="move-prompt-bottom" data-id="${escapeHtml(
+                pid
+              )}" ${realIdx >= state.prompts.length - 1 ? 'disabled' : ''} title="一键置底">⤓</button>
+              <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="copy-text-full" data-id="${escapeHtml(
+                pid
+              )}" title="一键复制标题与正文">📋</button>
+              <button type="button" class="nnpr-btn nnpr-btn-sm ${
+                isCopyOpen ? 'nnpr-btn-primary' : ''
+              }" data-action="toggle-copy-panel" data-id="${escapeHtml(pid)}">复制</button>
+              ${
+                !isPlaceholderPrompt(p)
+                  ? `<button type="button" class="nnpr-btn nnpr-btn-sm" data-action="jump-edit" data-id="${escapeHtml(
+                      pid
+                    )}" title="跳转到编辑与快替页精修">精修</button>`
+                  : ''
+              }
+              ${
+                !isProtectedPrompt(p)
+                  ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="delete-prompt" data-id="${escapeHtml(
+                      pid
+                    )}">删</button>`
+                  : ''
+              }
+            </div>
+          </div>
+          ${isPreviewOpen ? renderPromptInlinePreview(p) : ''}
+          ${isSettingsOpen ? renderPromptInlineSettings(p) : ''}
+          ${isCopyOpen ? renderPromptCopyPanel(p) : ''}
+        </div>
+      `;
+    };
+
+    const folders = pData.folders || [];
+    const filteredMap = new Map(filtered.map((p) => [getPromptId(p), p]));
+    const isFiltering = q.length > 0 || state.promptFilter !== 'all';
+
+    // 选择展示模式
+    let effectiveViewMode = state.store.entryViewMode;
+    if (effectiveViewMode === 'baibai' && !baibaiInfo.detected) effectiveViewMode = folders.length > 0 ? 'folder' : 'flat';
+    if (effectiveViewMode === 'folder' && folders.length === 0) effectiveViewMode = baibaiInfo.detected ? 'baibai' : 'flat';
+
+    let listBodyHtml = '';
+    if (effectiveViewMode === 'baibai' && baibaiInfo.detected) {
+      const bbGroupedSet = new Set();
+      baibaiInfo.groups.forEach((g) => g.promptIds.forEach((id) => bbGroupedSet.add(id)));
+      const bbFavMembers = state.prompts.filter((p) => baibaiInfo.favorites.has(getPromptId(p)) && filteredMap.has(getPromptId(p)));
+
+      const favBlock =
+        bbFavMembers.length > 0
+          ? `<div class="nnpr-section">
+              <div class="nnpr-section-head" data-action="toggle-baibai-group" data-key="__bb_fav__">
+                <span>${state.baibaiCollapsedKeys.has('__bb_fav__') ? '▸' : '▾'} ⭐ 柏宝箱星标收藏（${bbFavMembers.length}）</span>
+                <span class="nnpr-badge nnpr-badge-purple">只读同步</span>
+              </div>
+              ${
+                state.baibaiCollapsedKeys.has('__bb_fav__')
+                  ? ''
+                  : `<div class="nnpr-section-list">${bbFavMembers.map(renderPromptRow).join('')}</div>`
+              }
+            </div>`
+          : '';
+
+      const bbGroupsHtml = baibaiInfo.groups
+        .map((g) => {
+          const members = state.prompts.filter((p) => g.promptIds.includes(getPromptId(p)));
+          const shown = members.filter((p) => filteredMap.has(getPromptId(p)));
+          if (isFiltering && shown.length === 0) return '';
+          const onCnt = members.filter((p) => p.enabled).length;
+          const grpTok = members.reduce((s, p) => s + (p.enabled ? estimateTokens(p.content || '') : 0), 0);
+          const collapsed = isFiltering ? false : state.baibaiCollapsedKeys.has(g.id);
+          return `
+            <div class="nnpr-section">
+              <div class="nnpr-section-head" data-action="toggle-baibai-group" data-key="${escapeHtml(g.id)}">
+                <span>${collapsed ? '▸' : '▾'} ✨ ${escapeHtml(g.name)}（${onCnt}/${members.length}）</span>
+                <div style="display:flex; gap:5px; align-items:center;">
+                  <span class="nnpr-badge nnpr-badge-muted">~${grpTok}t</span>
+                  <span class="nnpr-badge nnpr-badge-purple">${escapeHtml(baibaiInfo.sourceLabel)}</span>
+                </div>
+              </div>
+              ${collapsed ? '' : `<div class="nnpr-section-list">${shown.map(renderPromptRow).join('')}</div>`}
+            </div>
+          `;
+        })
+        .join('');
+
+      const bbUngrouped = filtered.filter((p) => !bbGroupedSet.has(getPromptId(p)));
+      listBodyHtml = `
+        ${favBlock}
+        ${bbGroupsHtml}
+        ${
+          bbUngrouped.length === 0 && !isFiltering
+            ? ''
+            : `<div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;"><span>📄 未归属分组条目（${bbUngrouped.length}）</span></div>
+                <div class="nnpr-section-list">
+                  ${bbUngrouped.length === 0 ? `<div class="nnpr-empty">没有符合条件的条目</div>` : bbUngrouped.map(renderPromptRow).join('')}
+                </div>
+              </div>`
+        }
+      `;
+    } else if (effectiveViewMode === 'folder' && folders.length > 0) {
+      const groupedIdSet = new Set();
+      folders.forEach((f) => (f.ids || []).forEach((id) => groupedIdSet.add(id)));
+
+      const foldersHtml = folders
+        .map((f, fIdx) => {
+          const allMembers = state.prompts.filter((p) => (f.ids || []).includes(getPromptId(p)));
+          const shownMembers = allMembers.filter((p) => filteredMap.has(getPromptId(p)));
+          if (isFiltering && shownMembers.length === 0) return '';
+          const onCount = allMembers.filter((p) => p.enabled).length;
+          const folderTokens = allMembers.reduce((sum, p) => sum + (p.enabled ? estimateTokens(p.content || '') : 0), 0);
+          const isCollapsed = isFiltering ? false : Boolean(f.collapsed);
+
+          return `
+            <div class="nnpr-section">
+              <div class="nnpr-folder-head">
+                <div class="nnpr-folder-top">
+                  <div class="nnpr-switch ${!f.muted ? 'on' : ''}" data-action="toggle-folder-master" data-id="${escapeHtml(
+                    f.id
+                  )}" title="${f.muted ? '恢复文件夹内原有开关' : '关闭整组并记住原开关'}"></div>
+                  <span class="nnpr-folder-title" data-action="toggle-folder-collapse" data-id="${escapeHtml(
+                    f.id
+                  )}">${isCollapsed ? '▸' : '▾'} 📁 ${escapeHtml(f.name)}（${onCount}/${allMembers.length}）</span>
+                </div>
+                <div class="nnpr-folder-bottom">
+                  <div class="nnpr-folder-meta">
+                    ${f.exclusive ? `<span class="nnpr-badge nnpr-badge-purple">单选</span>` : ''}
+                    ${f.muted ? `<span class="nnpr-badge nnpr-badge-muted">已记住</span>` : ''}
+                    <span class="nnpr-badge nnpr-badge-muted">~${folderTokens}t</span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:4px;">
+                    <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="folder-move-up" data-id="${escapeHtml(
+                      f.id
+                    )}" ${fIdx === 0 ? 'disabled' : ''} title="文件夹上移">↑</button>
+                    <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="folder-move-down" data-id="${escapeHtml(
+                      f.id
+                    )}" ${fIdx === folders.length - 1 ? 'disabled' : ''} title="文件夹下移">↓</button>
+                    <button type="button" class="nnpr-btn nnpr-btn-icon nnpr-btn-sm" data-action="folder-export-text" data-id="${escapeHtml(
+                      f.id
+                    )}" title="复制该文件夹纯文本">📄</button>
+                    <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="folder-edit" data-id="${escapeHtml(
+                      f.id
+                    )}">编辑</button>
+                  </div>
+                </div>
+              </div>
+              ${
+                isCollapsed
+                  ? ''
+                  : `<div class="nnpr-section-list">
+                      ${
+                        shownMembers.length === 0
+                          ? `<div class="nnpr-empty" style="padding:12px;">文件夹为空，点右上角「编辑」勾选条目</div>`
+                          : shownMembers.map(renderPromptRow).join('')
+                      }
+                    </div>`
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      const ungroupedFiltered = filtered.filter((p) => !groupedIdSet.has(getPromptId(p)));
+      listBodyHtml = `
+        ${foldersHtml}
+        ${
+          ungroupedFiltered.length === 0 && !isFiltering
+            ? ''
+            : `<div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;"><span>📄 未分组条目（${ungroupedFiltered.length}）</span></div>
+                <div class="nnpr-section-list">
+                  ${
+                    ungroupedFiltered.length === 0
+                      ? `<div class="nnpr-empty">没有符合条件的条目</div>`
+                      : ungroupedFiltered.map(renderPromptRow).join('')
+                  }
+                </div>
+              </div>`
+        }
+      `;
+    } else {
+      listBodyHtml = `
+        <div class="nnpr-section">
+          <div class="nnpr-section-list">
+            ${
+              filtered.length === 0
+                ? `<div class="nnpr-empty">没有符合条件的条目</div>`
+                : filtered.map(renderPromptRow).join('')
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="nnpr-toolbar">
+        <input type="text" class="nnpr-input" id="nnpr-prompt-search" placeholder="搜索条目标题或正文..." value="${escapeHtml(
+          state.promptSearch
+        )}" style="flex:1;" />
+        <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="new-prompt-open">＋ 新建</button>
+        <button type="button" class="nnpr-btn ${state.editingFolder ? 'nnpr-btn-primary' : ''}" data-action="folder-new">📁 文件夹</button>
+        <button type="button" class="nnpr-btn ${state.batchSelectMode ? 'nnpr-btn-primary' : ''}" data-action="toggle-batch-mode">☑️ 批量</button>
+        <button type="button" class="nnpr-btn ${state.showPresetAuditBar ? 'nnpr-btn-primary' : ''}" data-action="toggle-preset-audit">🧹 体检</button>
+        <button type="button" class="nnpr-btn ${state.showPresetExportBar ? 'nnpr-btn-primary' : ''}" data-action="toggle-preset-export">📄 导出</button>
+        <button type="button" class="nnpr-btn" data-action="prompt-refresh">刷新</button>
+      </div>
+      ${
+        state.showPresetExportBar
+          ? `<div class="nnpr-card">
+              <div class="nnpr-toolbar" style="justify-content:space-between;">
+                <span class="nnpr-muted">将预设「${escapeHtml(state.currentPreset || '')}」的提示词整理为纯文本阅读版（不含任何 API Key）：</span>
+                <div style="display:flex; gap:6px;">
+                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="preset-export-copy">📋 复制纯文本</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="preset-export-txt">⬇ 下载 .txt</button>
+                </div>
+              </div>
+            </div>`
+          : ''
+      }
+      ${
+        state.showPresetAuditBar
+          ? (() => {
+              const audit = computeCurrentPresetAudit();
+              return `
+                <div class="nnpr-card">
+                  <div class="nnpr-toolbar" style="justify-content:space-between;">
+                    <strong>🧹 本预设重复 / 空条目体检</strong>
+                    <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="toggle-preset-audit">收起</button>
+                  </div>
+                  <div class="nnpr-muted">发现 <b>${audit.dupGroups.length}</b> 组完全重复条目，<b>${audit.empties.length}</b> 条空白条目（已自动排除占位符）。</div>
+                  ${
+                    audit.dupGroups.length === 0 && audit.empties.length === 0
+                      ? `<div class="nnpr-empty" style="padding:10px;">✨ 非常干净，没有重复或空白条目！</div>`
+                      : `
+                        ${audit.dupGroups
+                          .map(
+                            (grp, gIdx) => `
+                              <div class="nnpr-section">
+                                <div class="nnpr-section-head" style="cursor:default;"><span>🔁 重复组 #${gIdx + 1}（共 ${grp.length} 条正文相同）</span></div>
+                                <div class="nnpr-section-list">
+                                  ${grp
+                                    .map((item) => {
+                                      const pid = getPromptId(item);
+                                      return `
+                                        <div class="nnpr-row-wrap"><div class="nnpr-row">
+                                          <span class="nnpr-item-name" data-action="jump-edit" data-id="${escapeHtml(pid)}">${escapeHtml(
+                                            item.name || pid
+                                          )}</span>
+                                          <div style="display:flex; gap:5px;">
+                                            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="jump-edit" data-id="${escapeHtml(pid)}">看</button>
+                                            ${
+                                              !isProtectedPrompt(item)
+                                                ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="delete-prompt" data-id="${escapeHtml(pid)}">删</button>`
+                                                : ''
+                                            }
+                                          </div>
+                                        </div></div>
+                                      `;
+                                    })
+                                    .join('')}
+                                </div>
+                              </div>
+                            `
+                          )
+                          .join('')}
+                        ${
+                          audit.empties.length > 0
+                            ? `<div class="nnpr-section">
+                                <div class="nnpr-section-head" style="cursor:default;"><span>⬜ 空白正文条目（${audit.empties.length}）</span></div>
+                                <div class="nnpr-section-list">
+                                  ${audit.empties
+                                    .map((item) => {
+                                      const pid = getPromptId(item);
+                                      return `
+                                        <div class="nnpr-row-wrap"><div class="nnpr-row">
+                                          <span class="nnpr-item-name" data-action="jump-edit" data-id="${escapeHtml(pid)}">${escapeHtml(
+                                            item.name || pid
+                                          )}</span>
+                                          <div style="display:flex; gap:5px;">
+                                            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="jump-edit" data-id="${escapeHtml(pid)}">编辑</button>
+                                            ${
+                                              !isProtectedPrompt(item)
+                                                ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="delete-prompt" data-id="${escapeHtml(pid)}">删</button>`
+                                                : ''
+                                            }
+                                          </div>
+                                        </div></div>
+                                      `;
+                                    })
+                                    .join('')}
+                                </div>
+                              </div>`
+                            : ''
+                        }
+                      `
+                  }
+                </div>
+              `;
+            })()
+          : ''
+      }
+      ${state.creatingPrompt ? renderNewPromptCard() : ''}
+      ${state.editingFolder ? renderFolderEditorCard() : ''}
+      ${state.batchSelectMode ? renderBatchBar() : ''}
+      <div class="nnpr-pills" style="align-items:center; justify-content:space-between;">
+        <div class="nnpr-pills">
+          ${[
+            ['all', '全部'],
+            ['on', '已开启'],
+            ['off', '已关闭'],
+            ['locked', '🔒 锁定'],
+            ['in_chat', '@D 深度'],
+            ['system', '🛡️ 系统/占位'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnpr-pill ${
+                  state.promptFilter === val ? 'active' : ''
+                }" data-action="prompt-filter" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+          ${
+            folders.length > 0 || baibaiInfo.detected
+              ? `<button type="button" class="nnpr-pill active" data-action="cycle-entry-view-mode" title="在文件夹 / 柏宝箱分组 / 平铺列表之间切换">${
+                  effectiveViewMode === 'baibai'
+                    ? `✨ 视图：${escapeHtml(baibaiInfo.sourceLabel)}`
+                    : effectiveViewMode === 'folder'
+                    ? '📂 视图：本地文件夹'
+                    : '📄 视图：平铺列表'
+                }</button>`
+              : ''
+          }
+        </div>
+        <span class="nnpr-badge nnpr-badge-muted" title="估算 Token（已开启 / 全部）">已开 ~${stats.enabledTokens}t / 共 ~${stats.totalTokens}t</span>
+      </div>
+      ${listBodyHtml}
+    `;
+  }
+
+  function renderReplaceTab() {
+    const sub = state.replaceSubTab;
+    return `
+      <div class="nnpr-pills">
+        <button type="button" class="nnpr-pill ${sub === 'single' ? 'active' : ''}" data-action="replace-sub" data-val="single">单条编辑 / 覆写</button>
+        <button type="button" class="nnpr-pill ${sub === 'batch' ? 'active' : ''}" data-action="replace-sub" data-val="batch">预设内批量替换</button>
+      </div>
+      ${sub === 'single' ? renderSingleReplace() : renderBatchReplace()}
+    `;
+  }
+
+  function renderSingleReplace() {
+    const editablePrompts = state.prompts.filter((p) => !isPlaceholderPrompt(p));
+    if (editablePrompts.length === 0) {
+      return `<div class="nnpr-card"><div class="nnpr-empty">当前预设没有可编辑正文的条目</div></div>`;
+    }
+    return `
+      <div class="nnpr-card">
+        <select class="nnpr-select" id="nnpr-single-select">
+          ${editablePrompts
+            .map((p) => {
+              const pid = getPromptId(p);
+              return `<option value="${escapeHtml(pid)}" ${pid === state.selectedPromptId ? 'selected' : ''}>${
+                p.enabled ? '[开] ' : '[关] '
+              }${escapeHtml(p.name || pid)}</option>`;
+            })
+            .join('')}
+        </select>
+        <input type="text" class="nnpr-input" id="nnpr-single-name" value="${escapeHtml(state.singleDraftName)}" placeholder="条目标题" />
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="nnpr-muted">正文快捷编辑</span>
+          <button type="button" class="nnpr-btn nnpr-btn-sm ${
+            state.singleFindOpen ? 'nnpr-btn-primary' : ''
+          }" data-action="toggle-single-find">🔎 仅本条替换</button>
+        </div>
+        ${
+          state.singleFindOpen
+            ? `<div class="nnpr-inline-drawer" style="display:flex; flex-direction:column; gap:6px; margin-top:0;">
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <input type="text" class="nnpr-input" id="nnpr-single-find" placeholder="查找本条内容..." value="${escapeHtml(
+                    state.singleFindText
+                  )}" style="flex:1; min-width:120px;" />
+                  <input type="text" class="nnpr-input" id="nnpr-single-replace" placeholder="替换为（留空即删除）..." value="${escapeHtml(
+                    state.singleReplaceText
+                  )}" style="flex:1; min-width:120px;" />
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <label class="nnpr-muted" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                    <input type="checkbox" id="nnpr-single-find-case" ${state.singleFindCase ? 'checked' : ''} /> 区分大小写
+                  </label>
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="nnpr-muted" id="nnpr-single-find-count">${
+                      state.singleFindText
+                        ? `匹配 ${countSingleFindMatches(
+                            state.singleDraftContent,
+                            state.singleFindText,
+                            state.singleFindCase
+                          )} 处`
+                        : '输入查找词'
+                    }</span>
+                    <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="single-replace-run">⚡ 替换本条</button>
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
+        ${renderSnippetBar('nnpr-single-textarea')}
+        <textarea class="nnpr-textarea" id="nnpr-single-textarea" placeholder="编辑或粘贴新的提示词正文...">${escapeHtml(
+          state.singleDraftContent
+        )}</textarea>
+        <div class="nnpr-muted" id="nnpr-single-token-info">约 ${(state.singleDraftContent || '').length} 字 / ~${estimateTokens(
+          state.singleDraftContent
+        )} tokens</div>
+        <div class="nnpr-toolbar" style="justify-content:space-between;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="nnpr-btn nnpr-btn-danger" data-action="single-clear">清空正文</button>
+            ${
+              state.lastSavedSnapshots[`${state.currentPreset}:${state.selectedPromptId}`]
+                ? `<button type="button" class="nnpr-btn" data-action="single-undo">↩️ 撤回上一版</button>`
+                : ''
+            }
+            <button type="button" class="nnpr-btn" data-action="single-copy-text">📋 复制正文</button>
+          </div>
+          <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="single-save">💾 保存覆盖</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderBatchReplace() {
+    const preview = state.batchPreview;
+    return `
+      <div class="nnpr-card">
+        <input type="text" class="nnpr-input" id="nnpr-batch-find" placeholder="查找内容..." value="${escapeHtml(
+          state.batchFind
+        )}" />
+        <input type="text" class="nnpr-input" id="nnpr-batch-replace" placeholder="替换为（留空表示删除）..." value="${escapeHtml(
+          state.batchReplace
+        )}" />
+        <div class="nnpr-toolbar">
+          <select class="nnpr-select" id="nnpr-batch-scope" style="width:auto;">
+            <option value="all" ${state.batchScope === 'all' ? 'selected' : ''}>全部条目</option>
+            <option value="on" ${state.batchScope === 'on' ? 'selected' : ''}>仅已开启</option>
+            <option value="off" ${state.batchScope === 'off' ? 'selected' : ''}>仅已关闭</option>
+          </select>
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <input type="checkbox" id="nnpr-batch-case" ${state.batchCaseSensitive ? 'checked' : ''} /> 区分大小写
+          </label>
+        </div>
+        <div class="nnpr-toolbar">
+          <button type="button" class="nnpr-btn" data-action="batch-preview">🔍 预览命中</button>
+          <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="batch-run" ${
+            !preview || preview.totalMatches === 0 ? 'disabled' : ''
+          }>确认批量替换</button>
+        </div>
+      </div>
+      ${
+        preview
+          ? `<div class="nnpr-card">
+              <div>共命中 <b>${preview.entries.length}</b> 条，合计 <b>${preview.totalMatches}</b> 处</div>
+              ${
+                preview.entries.length === 0
+                  ? `<div class="nnpr-muted">无匹配内容</div>`
+                  : `<div class="nnpr-section"><div class="nnpr-section-list">
+                      ${preview.entries
+                        .map(
+                          (item) =>
+                            `<div class="nnpr-row-wrap"><div class="nnpr-row"><span>${escapeHtml(
+                              item.name
+                            )}</span><span class="nnpr-badge">${item.count} 处</span></div></div>`
+                        )
+                        .join('')}
+                    </div></div>`
+              }
+            </div>`
+          : ''
+      }
+    `;
+  }
+
+  function renderCrossView() {
+    const tab = state.crossTab;
+    const pool = getActiveScanPool();
+    const cfg = state.store.scanConfig;
+    const modeName = cfg.mode === 'whitelist' ? '仅扫白名单' : cfg.mode === 'blacklist' ? '排除黑名单' : '全部预设';
+
+    const renderScopeSub = () => {
+      const q = state.crossScopeSearch.trim().toLowerCase();
+      const list = state.allNames.filter((n) => !q || n.toLowerCase().includes(q)).slice(0, 60);
+      const activeList = cfg.mode === 'blacklist' ? cfg.blacklist : cfg.whitelist;
+      const activeSet = new Set(activeList);
+
+      return `
+        <div class="nnpr-card">
+          <strong>扫描名单模式（永久保存）</strong>
+          <div class="nnpr-pills">
+            <button type="button" class="nnpr-pill ${cfg.mode === 'whitelist' ? 'active' : ''}" data-action="cross-mode" data-val="whitelist">✅ 只扫白名单 (${cfg.whitelist.length})</button>
+            <button type="button" class="nnpr-pill ${cfg.mode === 'blacklist' ? 'active' : ''}" data-action="cross-mode" data-val="blacklist">🚫 排除黑名单 (${cfg.blacklist.length})</button>
+            <button type="button" class="nnpr-pill ${cfg.mode === 'all' ? 'active' : ''}" data-action="cross-mode" data-val="all">📚 全部 (${state.allNames.length})</button>
+          </div>
+          <div class="nnpr-muted">当前生效范围：<b>${modeName}</b>，共 <b>${pool.length}</b> 个预设参与跨预设缝合与批量替换。</div>
+          ${
+            cfg.mode === 'all'
+              ? ''
+              : `<div class="nnpr-toolbar">
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-import-fav">＋ 导入常用收藏</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-danger" data-action="cross-clear-list">清空当前名单</button>
+                </div>
+                <input type="text" class="nnpr-input" id="nnpr-cross-scope-search" placeholder="搜索预设加入${
+                  cfg.mode === 'whitelist' ? '白名单' : '黑名单'
+                }..." value="${escapeHtml(state.crossScopeSearch)}" />
+                <div class="nnpr-copy-targets" style="max-height:260px;">
+                  ${list
+                    .map((pName) => {
+                      const isSel = activeSet.has(pName);
+                      return `
+                        <div class="nnpr-copy-target-item ${isSel ? 'selected' : ''}" data-action="cross-toggle-scope-preset" data-preset="${escapeHtml(
+                        pName
+                      )}">
+                          <span>${isSel ? '☑' : '☐'}</span>
+                          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                            pName
+                          )}</span>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>`
+          }
+        </div>
+      `;
+    };
+
+    const renderCompareSub = () => {
+      const selectable = pool.length > 0 ? pool : state.allNames;
+      const q = state.crossCompareSearch.trim().toLowerCase();
+      const targetCandidates = selectable
+        .filter((n) => n !== state.crossRefPreset && (!q || n.toLowerCase().includes(q)))
+        .slice(0, 50);
+      const res = state.crossCompareResult;
+
+      return `
+        <div class="nnpr-card">
+          <div class="nnpr-muted">先选 1 个「参考预设」，再勾要对比的目标预设（只比对和缝合提示词条目，绝不动温度/Top P 等采样参数）。</div>
+          <select class="nnpr-select" id="nnpr-cross-ref-select">
+            ${selectable
+              .map(
+                (n) =>
+                  `<option value="${escapeHtml(n)}" ${n === state.crossRefPreset ? 'selected' : ''}>📌 参考预设：${escapeHtml(
+                    n
+                  )}</option>`
+              )
+              .join('')}
+          </select>
+          <div class="nnpr-toolbar" style="justify-content:space-between;">
+            <span class="nnpr-muted">已勾 <b>${state.crossCompareTargets.size}</b> 个对比预设</span>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-cmp-all">全选范围</button>
+              <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-cmp-none">清空</button>
+            </div>
+          </div>
+          <input type="text" class="nnpr-input" id="nnpr-cross-cmp-search" placeholder="筛选对比预设..." value="${escapeHtml(
+            state.crossCompareSearch
+          )}" />
+          <div class="nnpr-copy-targets" style="max-height:150px;">
+            ${
+              targetCandidates.length === 0
+                ? `<div class="nnpr-empty" style="padding:10px;">没有可选的对比预设</div>`
+                : targetCandidates
+                    .map((n) => {
+                      const isSel = state.crossCompareTargets.has(n);
+                      return `
+                        <div class="nnpr-copy-target-item ${isSel ? 'selected' : ''}" data-action="cross-toggle-cmp-preset" data-preset="${escapeHtml(
+                        n
+                      )}">
+                          <span>${isSel ? '☑' : '☐'}</span>
+                          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(n)}</span>
+                        </div>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+          <button type="button" class="nnpr-btn nnpr-btn-primary" style="width:100%;" data-action="cross-run-compare" ${
+            state.crossCompareLoading ? 'disabled' : ''
+          }>${state.crossCompareLoading ? escapeHtml(state.crossCompareProgress || '对比中...') : '🧵 开始对比缝合体检'}</button>
+        </div>
+        ${
+          res
+            ? `
+              <div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;">
+                  <span>🟡 同名 / 相似但内容不同（${res.diffs.length}）</span>
+                </div>
+                <div class="nnpr-section-list">
+                  ${
+                    res.diffs.length === 0
+                      ? `<div class="nnpr-empty" style="padding:12px;">没有发现内容不一致的条目，太整齐啦！</div>`
+                      : res.diffs
+                          .map((d) => {
+                            const expanded = state.crossExpandedDiffKeys.has(d.key);
+                            const isMerging = state.crossMergeKey === d.key;
+                            const rId = getPromptId(d.refEntry);
+                            const tId = getPromptId(d.targetEntry);
+                            return `
+                              <div class="nnpr-row-wrap" style="padding:10px 12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                                  <div style="min-width:0; flex:1;">
+                                    <div style="font-weight:600;">${escapeHtml(d.refEntry.name || rId)}</div>
+                                    <div class="nnpr-muted">对比预设：${escapeHtml(d.targetPreset)} · ${escapeHtml(d.reason)}</div>
+                                  </div>
+                                  <div style="display:flex; gap:5px;">
+                                    <button type="button" class="nnpr-btn nnpr-btn-sm ${expanded ? 'nnpr-btn-primary' : ''}" data-action="cross-toggle-diff" data-key="${escapeHtml(
+                                      d.key
+                                    )}">${expanded ? '收起差异' : '🖍️ 看差异'}</button>
+                                    <button type="button" class="nnpr-btn nnpr-btn-sm ${isMerging ? 'nnpr-btn-primary' : ''}" data-action="cross-open-merge" data-key="${escapeHtml(
+                                      d.key
+                                    )}">✏️ 对比修改</button>
+                                  </div>
+                                </div>
+                                <div class="nnpr-toolbar" style="margin-top:8px;">
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-sync-diff" data-dir="ref-to-target" data-key="${escapeHtml(
+                                    d.key
+                                  )}">参考 → 覆盖对比预设</button>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-sync-diff" data-dir="target-to-ref" data-key="${escapeHtml(
+                                    d.key
+                                  )}">对比预设 → 覆回参考</button>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-sync-meta" data-pa="${escapeHtml(
+                                    d.refPreset
+                                  )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(d.targetPreset)}" data-ib="${escapeHtml(
+                              tId
+                            )}" title="把参考预设的开关/角色/插入位置同步到对比预设">⚙️ 同步设置</button>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-unify-state" data-pa="${escapeHtml(
+                                    d.refPreset
+                                  )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(d.targetPreset)}" data-ib="${escapeHtml(
+                              tId
+                            )}" data-mode="on">全开</button>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-unify-state" data-pa="${escapeHtml(
+                                    d.refPreset
+                                  )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(d.targetPreset)}" data-ib="${escapeHtml(
+                              tId
+                            )}" data-mode="off">全关</button>
+                                </div>
+                                ${expanded || isMerging ? renderLineDiffHtml(d.refEntry.content, d.targetEntry.content) : ''}
+                                ${
+                                  isMerging
+                                    ? `<div style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--nn-border); display:flex; flex-direction:column; gap:6px;">
+                                        <div class="nnpr-toolbar" style="justify-content:space-between;">
+                                          <span class="nnpr-muted">边看上方红绿差异边修改：</span>
+                                          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                                            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-merge-load" data-src="ref" data-key="${escapeHtml(
+                                              d.key
+                                            )}">载入参考</button>
+                                            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-merge-load" data-src="target" data-key="${escapeHtml(
+                                              d.key
+                                            )}">载入对比</button>
+                                            <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-merge-load" data-src="concat" data-key="${escapeHtml(
+                                              d.key
+                                            )}">拼接两版</button>
+                                          </div>
+                                        </div>
+                                        <textarea class="nnpr-textarea" id="nnpr-cross-merge-ta" style="min-height:140px;">${escapeHtml(
+                                          state.crossMergeDraft
+                                        )}</textarea>
+                                        <div class="nnpr-toolbar">
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-merge-save" data-target="ref" data-key="${escapeHtml(
+                                            d.key
+                                          )}">存到参考预设</button>
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-merge-save" data-target="target" data-key="${escapeHtml(
+                                            d.key
+                                          )}">存到对比预设</button>
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-merge-save" data-target="both" data-key="${escapeHtml(
+                                            d.key
+                                          )}">✨ 同时覆盖两边</button>
+                                        </div>
+                                      </div>`
+                                    : ''
+                                }
+                              </div>
+                            `;
+                          })
+                          .join('')
+                  }
+                </div>
+              </div>
+
+              <div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;">
+                  <span>🔴 对比预设缺少的条目（${res.missingInTargets.length}）</span>
+                  ${
+                    res.missingInTargets.length > 0
+                      ? `<button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-copy-all-missing">一键按相对顺序全补</button>`
+                      : ''
+                  }
+                </div>
+                <div class="nnpr-section-list">
+                  ${
+                    res.missingInTargets.length === 0
+                      ? `<div class="nnpr-empty" style="padding:12px;">对比预设没有缺少参考预设里的条目</div>`
+                      : res.missingInTargets
+                          .map(
+                            (m, idx) => `
+                              <div class="nnpr-row-wrap">
+                                <div class="nnpr-row">
+                                  <div class="nnpr-row-main" style="flex-direction:column; align-items:flex-start; gap:2px;">
+                                    <span class="nnpr-item-name" style="cursor:default;">${escapeHtml(
+                                      m.entry.name || getPromptId(m.entry)
+                                    )}</span>
+                                    <span class="nnpr-muted">缺少于：${escapeHtml(m.targetPreset)} · ${escapeHtml(getPosBadgeText(m.entry))}</span>
+                                  </div>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-copy-missing" data-type="missing" data-idx="${idx}">按顺序补过去</button>
+                                </div>
+                              </div>
+                            `
+                          )
+                          .join('')
+                  }
+                </div>
+              </div>
+
+              <div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;">
+                  <span>🟣 对比预设多出来的条目（${res.extraInTargets.length}）</span>
+                </div>
+                <div class="nnpr-section-list">
+                  ${
+                    res.extraInTargets.length === 0
+                      ? `<div class="nnpr-empty" style="padding:12px;">对比预设没有多出来的条目</div>`
+                      : res.extraInTargets
+                          .map(
+                            (m, idx) => `
+                              <div class="nnpr-row-wrap">
+                                <div class="nnpr-row">
+                                  <div class="nnpr-row-main" style="flex-direction:column; align-items:flex-start; gap:2px;">
+                                    <span class="nnpr-item-name" style="cursor:default;">${escapeHtml(
+                                      m.entry.name || getPromptId(m.entry)
+                                    )}</span>
+                                    <span class="nnpr-muted">来自：${escapeHtml(m.targetPreset)} · ${escapeHtml(getPosBadgeText(m.entry))}</span>
+                                  </div>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-copy-missing" data-type="extra" data-idx="${idx}">按顺序补回参考</button>
+                                </div>
+                              </div>
+                            `
+                          )
+                          .join('')
+                  }
+                </div>
+              </div>
+
+              <div class="nnpr-section">
+                <div class="nnpr-section-head" data-action="cross-toggle-same">
+                  <span>${state.crossCompareSameCollapsed ? '▸' : '▾'} 🟢 完全相同的条目（${res.sameItems.length}）</span>
+                  <span class="nnpr-muted" style="font-weight:400;">${state.crossCompareSameCollapsed ? '展开' : '收起'}</span>
+                </div>
+                ${
+                  state.crossCompareSameCollapsed
+                    ? ''
+                    : `<div class="nnpr-section-list">
+                        ${
+                          res.sameItems.length === 0
+                            ? `<div class="nnpr-empty" style="padding:12px;">暂无完全相同的条目</div>`
+                            : res.sameItems
+                                .map((s) => {
+                                  const rId = getPromptId(s.refEntry);
+                                  const tId = getPromptId(s.targetEntry);
+                                  return `
+                                    <div class="nnpr-row-wrap">
+                                      <div class="nnpr-row">
+                                        <div class="nnpr-row-main" style="flex-direction:column; align-items:flex-start; gap:2px;">
+                                          <span class="nnpr-item-name" style="cursor:default;">${escapeHtml(
+                                            s.refEntry.name || rId
+                                          )}</span>
+                                          <span class="nnpr-muted">已同步：${escapeHtml(s.targetPreset)}</span>
+                                        </div>
+                                        <div class="nnpr-row-actions" style="width:auto;">
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-unify-state" data-pa="${escapeHtml(
+                                            s.refPreset
+                                          )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(s.targetPreset)}" data-ib="${escapeHtml(
+                                    tId
+                                  )}" data-mode="on">全开</button>
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-unify-state" data-pa="${escapeHtml(
+                                            s.refPreset
+                                          )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(s.targetPreset)}" data-ib="${escapeHtml(
+                                    tId
+                                  )}" data-mode="off">全关</button>
+                                          <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-sync-meta" data-pa="${escapeHtml(
+                                            s.refPreset
+                                          )}" data-ia="${escapeHtml(rId)}" data-pb="${escapeHtml(s.targetPreset)}" data-ib="${escapeHtml(
+                                    tId
+                                  )}">⚙️ 同步设置</button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  `;
+                                })
+                                .join('')
+                        }
+                      </div>`
+                }
+              </div>
+            `
+            : ''
+        }
+      `;
+    };
+
+    const renderCrossBatchSub = () => {
+      const pv = state.crossBatchPreview;
+      return `
+        <div class="nnpr-card">
+          <div class="nnpr-muted">扫描范围：<b>${modeName}（${pool.length} 个预设）</b>，可先在「扫描名单」微调范围。</div>
+          <input type="text" class="nnpr-input" id="nnpr-cross-batch-find" placeholder="跨预设查找内容..." value="${escapeHtml(
+            state.crossBatchFind
+          )}" />
+          <input type="text" class="nnpr-input" id="nnpr-cross-batch-replace" placeholder="替换为（留空表示删除）..." value="${escapeHtml(
+            state.crossBatchReplace
+          )}" />
+          <div class="nnpr-toolbar">
+            <select class="nnpr-select" id="nnpr-cross-batch-scope" style="width:auto;">
+              <option value="all" ${state.crossBatchScope === 'all' ? 'selected' : ''}>全部条目</option>
+              <option value="on" ${state.crossBatchScope === 'on' ? 'selected' : ''}>仅已开启</option>
+              <option value="off" ${state.crossBatchScope === 'off' ? 'selected' : ''}>仅已关闭</option>
+            </select>
+            <label style="display:inline-flex; align-items:center; gap:5px;">
+              <input type="checkbox" id="nnpr-cross-batch-case" ${state.crossBatchCase ? 'checked' : ''} /> 区分大小写
+            </label>
+          </div>
+          <div class="nnpr-toolbar">
+            <button type="button" class="nnpr-btn" data-action="cross-batch-preview" ${
+              state.crossBatchLoading ? 'disabled' : ''
+            }>${state.crossBatchLoading ? escapeHtml(state.crossBatchProgress || '处理中...') : '🔍 扫描命中预览'}</button>
+            <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="cross-batch-run" ${
+              state.crossBatchLoading || !pv || state.crossBatchSelectedPresets.size === 0 ? 'disabled' : ''
+            }>确认替换选中的 ${state.crossBatchSelectedPresets.size} 个预设</button>
+          </div>
+        </div>
+        ${
+          pv
+            ? `<div class="nnpr-card">
+                <div>已扫描 <b>${pv.scannedCount}</b> 个预设，命中 <b>${pv.presets.length}</b> 个共 <b>${pv.totalMatches}</b> 处（取消勾选可跳过）：</div>
+                ${
+                  pv.presets.length === 0
+                    ? `<div class="nnpr-empty" style="padding:12px;">没有命中任何内容</div>`
+                    : `<div class="nnpr-section"><div class="nnpr-section-list">
+                        ${pv.presets
+                          .map((item) => {
+                            const isSel = state.crossBatchSelectedPresets.has(item.preset);
+                            const isExp = state.crossBatchExpandedPresets.has(item.preset);
+                            const et = state.crossBatchEditTarget;
+                            return `
+                              <div class="nnpr-row-wrap">
+                                <div class="nnpr-row" style="${isSel ? 'background: var(--nn-accent-soft);' : ''}">
+                                  <div class="nnpr-row-main" data-action="cross-batch-toggle-preset" data-preset="${escapeHtml(
+                                    item.preset
+                                  )}" style="cursor:pointer;">
+                                    <span>${isSel ? '☑' : '☐'}</span>
+                                    <span class="nnpr-item-name">${escapeHtml(item.preset)}</span>
+                                    <span class="nnpr-badge">${item.entries.length}条 / ${item.totalHits}处</span>
+                                  </div>
+                                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-batch-expand-preset" data-preset="${escapeHtml(
+                                    item.preset
+                                  )}">${isExp ? '收起' : '单条微调'}</button>
+                                </div>
+                                ${
+                                  isExp
+                                    ? `<div class="nnpr-entry-settings">
+                                        ${item.entries
+                                          .map((ent) => {
+                                            const editingThis = et && et.preset === item.preset && et.id === ent.id;
+                                            return `
+                                              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(
+                                                  ent.name
+                                                )} <span class="nnpr-muted">(${ent.count}处)</span></span>
+                                                <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-batch-edit-entry" data-preset="${escapeHtml(
+                                                  item.preset
+                                                )}" data-id="${escapeHtml(ent.id)}">${editingThis ? '收起编辑' : '✏️ 修改'}</button>
+                                              </div>
+                                              ${
+                                                editingThis
+                                                  ? `<div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+                                                      <textarea class="nnpr-textarea" id="nnpr-cross-batch-edit-ta" style="min-height:130px;">${escapeHtml(
+                                                        et.content
+                                                      )}</textarea>
+                                                      <div class="nnpr-toolbar" style="justify-content:flex-end;">
+                                                        <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="cross-batch-edit-cancel">取消</button>
+                                                        <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-batch-edit-save">💾 保存此条</button>
+                                                      </div>
+                                                    </div>`
+                                                  : ''
+                                              }
+                                            `;
+                                          })
+                                          .join('')}
+                                      </div>`
+                                    : ''
+                                }
+                              </div>
+                            `;
+                          })
+                          .join('')}
+                      </div></div>`
+                }
+              </div>`
+            : ''
+        }
+      `;
+    };
+
+    const renderCrossFindSub = () => {
+      const fr = state.crossFindResults;
+      return `
+        <div class="nnpr-card">
+          <div class="nnpr-muted">在当前范围（<b>${modeName} ${pool.length} 个预设</b>）里搜标题或正文关键词，忘了哪条提示词在哪个预设里也能一秒揪出来：</div>
+          <div class="nnpr-toolbar">
+            <input type="text" class="nnpr-input" id="nnpr-cross-find-input" placeholder="输入关键词（如破限、文风、视角、标签）..." value="${escapeHtml(
+              state.crossFindQuery
+            )}" style="flex:1;" />
+            <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="cross-run-find" ${
+              state.crossFindLoading ? 'disabled' : ''
+            }>${state.crossFindLoading ? '搜索中...' : '🔎 搜索'}</button>
+          </div>
+          ${state.crossFindLoading ? `<div class="nnpr-muted">${escapeHtml(state.crossFindProgress)}</div>` : ''}
+        </div>
+        ${
+          fr
+            ? `<div class="nnpr-section">
+                <div class="nnpr-section-head" style="cursor:default;"><span>🔎 找到 ${fr.items.length} 条（已扫 ${fr.scannedCount} 个预设）</span></div>
+                <div class="nnpr-section-list">
+                  ${
+                    fr.items.length === 0
+                      ? `<div class="nnpr-empty" style="padding:12px;">没有搜到匹配的条目</div>`
+                      : fr.items
+                          .slice(0, 80)
+                          .map(
+                            (it) => `
+                              <div class="nnpr-row-wrap" style="padding:9px 12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                                  <div style="min-width:0; flex:1;">
+                                    <div style="font-weight:600;">${escapeHtml(it.name)}</div>
+                                    <div class="nnpr-muted">🧵 ${escapeHtml(it.preset)}</div>
+                                  </div>
+                                  <div style="display:flex; gap:5px; align-items:center;">
+                                    <div class="nnpr-switch ${it.enabled ? 'on' : ''}" data-action="cross-find-toggle" data-preset="${escapeHtml(
+                                      it.preset
+                                    )}" data-id="${escapeHtml(it.id)}" title="直接开关此条目"></div>
+                                    <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="cross-find-jump" data-preset="${escapeHtml(
+                                      it.preset
+                                    )}" data-id="${escapeHtml(it.id)}">去编辑</button>
+                                  </div>
+                                </div>
+                                ${
+                                  it.snippet
+                                    ? `<div class="nnpr-muted" style="margin-top:4px; word-break:break-word;">${escapeHtml(it.snippet)}</div>`
+                                    : ''
+                                }
+                              </div>
+                            `
+                          )
+                          .join('')
+                  }
+                </div>
+              </div>`
+            : ''
+        }
+      `;
+    };
+
+    return `
+      <div class="nnpr-pills">
+        <button type="button" class="nnpr-pill ${tab === 'compare' ? 'active' : ''}" data-action="cross-tab" data-val="compare">🔄 参考预设对比</button>
+        <button type="button" class="nnpr-pill ${tab === 'find' ? 'active' : ''}" data-action="cross-tab" data-val="find">🔎 跨预设找条目</button>
+        <button type="button" class="nnpr-pill ${tab === 'batch' ? 'active' : ''}" data-action="cross-tab" data-val="batch">✏️ 跨预设批量替换</button>
+        <button type="button" class="nnpr-pill ${tab === 'scope' ? 'active' : ''}" data-action="cross-tab" data-val="scope">📋 扫描名单 (${pool.length})</button>
+      </div>
+      ${
+        tab === 'compare'
+          ? renderCompareSub()
+          : tab === 'find'
+          ? renderCrossFindSub()
+          : tab === 'batch'
+          ? renderCrossBatchSub()
+          : renderScopeSub()
+      }
+    `;
+  }
+
+  function renderSettingsView() {
+    const b = state.store.buttons;
+    return `
+      <div class="nnpr-card">
+        <strong>🫧 毛玻璃与护眼主题</strong>
+        <div class="nnpr-pills">
+          ${[
+            ['glass-dark', '🫧 液态毛玻璃（默认）'],
+            ['dark', '🌙 纯色夜间'],
+            ['light', '☀️ 柔和纸书日间'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnpr-pill ${
+                  state.store.theme === val ? 'active' : ''
+                }" data-action="set-theme" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+        </div>
+        ${
+          state.store.theme === 'glass-dark'
+            ? `<div style="border-top:1px solid var(--nn-border); padding-top:10px; display:flex; flex-direction:column; gap:8px;">
+                <div>
+                  <div class="nnpr-muted">毛玻璃不透明度：<b id="nnpr-glass-op-val">${state.store.glassOpacity ?? 38}%</b>（越低越通透）</div>
+                  <input type="range" class="nnpr-range" id="nnpr-glass-opacity" min="15" max="85" step="1" value="${
+                    state.store.glassOpacity ?? 38
+                  }" />
+                </div>
+                <div>
+                  <div class="nnpr-muted">毛玻璃模糊度：<b id="nnpr-glass-blur-val">${state.store.glassBlur ?? 20}px</b></div>
+                  <input type="range" class="nnpr-range" id="nnpr-glass-blur" min="4" max="32" step="1" value="${
+                    state.store.glassBlur ?? 20
+                  }" />
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="nnpr-card">
+        <strong>入口按钮位置</strong>
+        <div class="nnpr-row" style="padding:4px 0;">
+          <span>🪄 魔法棒菜单（默认）</span>
+          <div class="nnpr-switch ${b.wand ? 'on' : ''}" data-action="toggle-btn-pos" data-key="wand"></div>
+        </div>
+        <div class="nnpr-row" style="padding:4px 0;">
+          <span>🧩 拓展页面折叠栏</span>
+          <div class="nnpr-switch ${b.extension ? 'on' : ''}" data-action="toggle-btn-pos" data-key="extension"></div>
+        </div>
+        <div class="nnpr-row" style="padding:4px 0;">
+          <span>🫧 屏幕悬浮球</span>
+          <div class="nnpr-switch ${b.floating ? 'on' : ''}" data-action="toggle-btn-pos" data-key="floating"></div>
+        </div>
+        ${
+          b.floating
+            ? `<div style="border-top:1px solid var(--nn-border); padding-top:10px;">
+                <div class="nnpr-muted" style="margin-bottom:6px;">悬浮球可直接拖动并自动贴边半隐身，也可用下方按钮微调：</div>
+                <div class="nnpr-toolbar" style="margin-bottom:6px;">
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-corner" data-corner="tl">左上</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-corner" data-corner="tr">右上</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-corner" data-corner="bl">左下</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-corner" data-corner="br">右下</button>
+                </div>
+                <div class="nnpr-toolbar" style="margin-bottom:10px;">
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-nudge" data-dir="up">↑ 上</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-nudge" data-dir="down">↓ 下</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-nudge" data-dir="left">← 左</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="float-nudge" data-dir="right">→ 右</button>
+                </div>
+                <div class="nnpr-muted" style="margin-bottom:6px;">悬浮球图标（点击速选或自定义 Emoji）：</div>
+                <div class="nnpr-toolbar" style="margin-bottom:8px;">
+                  ${['🧵', '🎀', '🫧', '🌙', '✨', '🦋']
+                    .map(
+                      (ic) =>
+                        `<button type="button" class="nnpr-btn nnpr-btn-sm ${
+                          (state.store.floatingIcon || '🧵') === ic ? 'nnpr-btn-primary' : ''
+                        }" data-action="float-icon" data-icon="${ic}">${ic}</button>`
+                    )
+                    .join('')}
+                  <input type="text" class="nnpr-input" id="nnpr-float-icon-input" value="${escapeHtml(
+                    state.store.floatingIcon || '🧵'
+                  )}" placeholder="自定义" style="width:68px; padding:4px 8px; font-size:12px;" />
+                </div>
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                  <div>
+                    <div class="nnpr-muted">悬浮球大小：<b id="nnpr-float-size-val">${state.store.floatingSize ?? 44}px</b></div>
+                    <input type="range" class="nnpr-range" id="nnpr-float-size" min="34" max="60" step="1" value="${
+                      state.store.floatingSize ?? 44
+                    }" />
+                  </div>
+                  <div>
+                    <div class="nnpr-muted">贴边闲置透明度：<b id="nnpr-float-idle-val">${state.store.floatingIdleOpacity ?? 30}%</b></div>
+                    <input type="range" class="nnpr-range" id="nnpr-float-idle-op" min="10" max="85" step="1" value="${
+                      state.store.floatingIdleOpacity ?? 30
+                    }" />
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="nnpr-card">
+        <strong>🙈 子预设名称隐私遮罩</strong>
+        <div class="nnpr-muted">在外面打开怕社死时开启～开启后全部子方案名自动遮罩，点小眼睛临时偷看，关闭面板后自动重新遮罩；正常模式下点小眼睛也可单独打码某一条。</div>
+        <div class="nnpr-pills">
+          ${[
+            ['none', '👁️ 正常显示'],
+            ['blur', '🫧 马赛克模糊'],
+            ['first', '🔤 只显首字'],
+            ['hidden', '🔒 完全隐藏'],
+          ]
+            .map(
+              ([val, label]) =>
+                `<button type="button" class="nnpr-pill ${
+                  (state.store.presetMaskMode || 'none') === val ? 'active' : ''
+                }" data-action="set-preset-mask" data-val="${val}">${label}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="nnpr-card">
+        <strong>🛡️ 安全备份（仅含本插件配置，绝不含任何 API Key / 反代 / 聊天隐私）</strong>
+        <div class="nnpr-muted">导出严格走白名单字段清洗，只保存子方案、锁定项、文件夹、收藏与主题设置；手机端独立浏览器若拦截下载，直接用「复制备份文本」存备忘录即可。</div>
+        <div class="nnpr-toolbar">
+          <button type="button" class="nnpr-btn nnpr-btn-primary" data-action="export-backup">导出 JSON 文件</button>
+          <button type="button" class="nnpr-btn" data-action="import-backup">导入 JSON 文件</button>
+          <button type="button" class="nnpr-btn" data-action="copy-backup-text">📋 复制备份文本</button>
+          <button type="button" class="nnpr-btn" data-action="toggle-paste-import">📥 粘贴文本导入</button>
+          <input type="file" id="nnpr-import-file" accept=".json" style="display:none;" />
+        </div>
+        ${
+          state.showPasteImport
+            ? `<div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
+                <textarea class="nnpr-textarea" id="nnpr-paste-import-ta" style="min-height:110px;" placeholder="把之前复制的备份 JSON 粘贴到这里...">${escapeHtml(
+                  state.pasteImportText
+                )}</textarea>
+                <div class="nnpr-toolbar" style="justify-content:flex-end;">
+                  <button type="button" class="nnpr-btn nnpr-btn-sm" data-action="toggle-paste-import">取消</button>
+                  <button type="button" class="nnpr-btn nnpr-btn-sm nnpr-btn-primary" data-action="confirm-paste-import">确认导入</button>
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  function bindRootDelegatedEvents(root) {
+    root.addEventListener('click', (e) => {
+      if (e.target.id === 'nnpr-backdrop') {
+        closeModal(true);
+        return;
+      }
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+
+      if (action === 'close-modal') closeModal();
+      else if (action === 'cycle-theme') cycleTheme();
+      else if (action === 'go-settings') {
+        state.view = 'settings';
+        renderModalContent(false);
+      } else if (action === 'go-cross') {
+        state.view = 'cross';
+        initCrossViewDefaults();
+        renderModalContent(false);
+      } else if (action === 'back-home') {
+        state.view = 'home';
+        state.editingSubPreset = null;
+        state.copyPanelId = null;
+        state.creatingPrompt = null;
+        state.batchSelectMode = false;
+        state.batchSelectedIds.clear();
+        state.batchCopyOpen = false;
+        state.editingFolder = null;
+        refreshPresetsLite();
+        renderModalContent(false);
+      } else if (action === 'home-refresh') {
+        refreshPresetsLite();
+        notify('已刷新预设列表', 'info');
+        renderModalContent(true);
+      } else if (action === 'clear-home-search') {
+        state.homeSearch = '';
+        state.allPresetsLimit = PAGE_SIZE;
+        renderModalContent(false);
+      } else if (action === 'toggle-home-sec') {
+        const sec = target.dataset.sec;
+        state.homeCollapsed[sec] = !state.homeCollapsed[sec];
+        if (sec === 'all') state.allPresetsLimit = PAGE_SIZE;
+        renderModalContent(true);
+      } else if (action === 'load-more-presets') {
+        state.allPresetsLimit += PAGE_SIZE;
+        renderModalContent(true);
+      } else if (action === 'load-preset') {
+        switchLoadedPreset(target.dataset.preset);
+      } else if (action === 'toggle-fav') {
+        toggleFavoritePreset(target.dataset.preset);
+      } else if (action === 'move-fav-up') {
+        moveFavoritePreset(target.dataset.preset, -1);
+      } else if (action === 'move-fav-down') {
+        moveFavoritePreset(target.dataset.preset, 1);
+      } else if (action === 'open-preset') {
+        openPreset(target.dataset.preset);
+      } else if (action === 'preset-tab') {
+        if (state.view === 'preset' && state.presetTab === 'prompts') {
+          state.promptsScrollTop = root.querySelector('#nnpr-body')?.scrollTop || 0;
+        }
+        state.presetTab = target.dataset.tab;
+        state.editingSubPreset = null;
+        state.copyPanelId = null;
+        state.creatingPrompt = null;
+        state.batchSelectMode = false;
+        state.batchSelectedIds.clear();
+        state.batchCopyOpen = false;
+        state.editingFolder = null;
+        renderModalContent(false);
+      } else if (action === 'prompt-refresh') {
+        refreshCurrentPreset(true);
+      } else if (action === 'new-prompt-open') {
+        if (state.creatingPrompt) {
+          state.creatingPrompt = null;
+          renderModalContent(false);
+        } else {
+          startNewPrompt();
+        }
+      } else if (action === 'new-prompt-cancel') {
+        state.creatingPrompt = null;
+        renderModalContent(false);
+      } else if (action === 'new-prompt-tpl') {
+        applyNewPromptTemplate(target.dataset.tpl);
+      } else if (action === 'new-prompt-submit') {
+        submitNewPrompt();
+      } else if (action === 'copy-text-full') {
+        copyPromptAsPlainText(target.dataset.id, 'full');
+      } else if (action === 'copy-text-only') {
+        copyPromptAsPlainText(target.dataset.id, 'content');
+      } else if (action === 'delete-prompt') {
+        deleteSinglePrompt(target.dataset.id);
+      } else if (action === 'toggle-batch-mode') {
+        state.batchSelectMode = !state.batchSelectMode;
+        state.batchSelectedIds.clear();
+        state.batchCopyOpen = false;
+        state.creatingPrompt = null;
+        state.copyPanelId = null;
+        renderModalContent(true);
+      } else if (action === 'toggle-batch-id') {
+        const id = target.dataset.id;
+        if (state.batchSelectedIds.has(id)) state.batchSelectedIds.delete(id);
+        else state.batchSelectedIds.add(id);
+        renderModalContent(true);
+      } else if (action === 'batch-select-all') {
+        const pData = getPresetStoreData(state.currentPreset);
+        const lockedSet = new Set(pData.lockedIds);
+        const q = state.promptSearch.trim().toLowerCase();
+        state.prompts.forEach((item) => {
+          const pid = getPromptId(item);
+          if (state.promptFilter === 'on' && !item.enabled) return;
+          if (state.promptFilter === 'off' && item.enabled) return;
+          if (state.promptFilter === 'locked' && !lockedSet.has(pid)) return;
+          if (state.promptFilter === 'in_chat' && getPromptPositionInfo(item).type !== 'in_chat') return;
+          if (state.promptFilter === 'system' && !isProtectedPrompt(item)) return;
+          if (q && !(item.name || '').toLowerCase().includes(q) && !(item.content || '').toLowerCase().includes(q)) return;
+          state.batchSelectedIds.add(pid);
+        });
+        renderModalContent(true);
+      } else if (action === 'batch-select-none') {
+        state.batchSelectedIds.clear();
+        renderModalContent(true);
+      } else if (action === 'batch-op') {
+        batchModifyPrompts(target.dataset.op);
+      } else if (action === 'batch-delete') {
+        batchDeletePrompts();
+      } else if (action === 'toggle-batch-copy') {
+        state.batchCopyOpen = !state.batchCopyOpen;
+        if (state.batchCopyOpen) {
+          state.batchCopySearch = '';
+          state.batchCopyTargets.clear();
+          refreshPresetsLite();
+        }
+        renderModalContent(true);
+      } else if (action === 'toggle-batch-copy-target') {
+        const pName = target.dataset.preset;
+        if (state.batchCopyTargets.has(pName)) state.batchCopyTargets.delete(pName);
+        else state.batchCopyTargets.add(pName);
+        renderModalContent(true);
+      } else if (action === 'confirm-batch-copy') {
+        batchCopyPromptsToPresets();
+      } else if (action === 'folder-new') {
+        if (state.editingFolder) {
+          state.editingFolder = null;
+          renderModalContent(false);
+        } else {
+          startNewFolder();
+        }
+      } else if (action === 'folder-edit') {
+        startEditFolder(target.dataset.id);
+      } else if (action === 'folder-cancel') {
+        state.editingFolder = null;
+        renderModalContent(false);
+      } else if (action === 'folder-save') {
+        saveEditingFolder();
+      } else if (action === 'folder-del') {
+        deleteFolder(target.dataset.id);
+      } else if (action === 'folder-toggle-exclusive') {
+        if (state.editingFolder) {
+          state.editingFolder.exclusive = !state.editingFolder.exclusive;
+          renderModalContent(true);
+        }
+      } else if (action === 'folder-toggle-id') {
+        if (state.editingFolder) {
+          const id = target.dataset.id;
+          if (state.editingFolder.ids.has(id)) state.editingFolder.ids.delete(id);
+          else state.editingFolder.ids.add(id);
+          renderModalContent(true);
+        }
+      } else if (action === 'toggle-folder-collapse') {
+        toggleFolderCollapse(target.dataset.id);
+      } else if (action === 'toggle-folder-master') {
+        toggleFolderMaster(target.dataset.id);
+      } else if (action === 'folder-move-up') {
+        moveFolder(target.dataset.id, -1);
+      } else if (action === 'folder-move-down') {
+        moveFolder(target.dataset.id, 1);
+      } else if (action === 'toggle-baibai-group') {
+        const k = target.dataset.key;
+        if (state.baibaiCollapsedKeys.has(k)) state.baibaiCollapsedKeys.delete(k);
+        else state.baibaiCollapsedKeys.add(k);
+        renderModalContent(true);
+      } else if (action === 'cycle-entry-view-mode') {
+        const pData = getPresetStoreData(state.currentPreset);
+        const bb = detectBaiBaiPresetGroups(state.currentPreset, state.prompts);
+        const modes = [];
+        if ((pData.folders || []).length > 0) modes.push('folder');
+        if (bb.detected) modes.push('baibai');
+        modes.push('flat');
+        const curIdx = modes.indexOf(state.store.entryViewMode);
+        state.store.entryViewMode = modes[(curIdx + 1) % modes.length];
+        saveStore();
+        renderModalContent(false);
+      } else if (action === 'single-undo') {
+        undoSinglePrompt();
+      } else if (action === 'cross-tab') {
+        state.crossTab = target.dataset.val;
+        renderModalContent(false);
+      } else if (action === 'cross-mode') {
+        state.store.scanConfig.mode = target.dataset.val;
+        saveStore();
+        initCrossViewDefaults();
+        renderModalContent(true);
+      } else if (action === 'cross-toggle-scope-preset') {
+        const pName = target.dataset.preset;
+        const cfg = state.store.scanConfig;
+        const arr = cfg.mode === 'blacklist' ? cfg.blacklist : cfg.whitelist;
+        const idx = arr.indexOf(pName);
+        if (idx >= 0) arr.splice(idx, 1);
+        else arr.push(pName);
+        saveStore();
+        renderModalContent(true);
+      } else if (action === 'cross-import-fav') {
+        const cfg = state.store.scanConfig;
+        const arr = cfg.mode === 'blacklist' ? cfg.blacklist : cfg.whitelist;
+        let added = 0;
+        (state.store.favorites || []).forEach((n) => {
+          if (state.allNames.includes(n) && !arr.includes(n)) {
+            arr.push(n);
+            added++;
+          }
+        });
+        saveStore();
+        notify(`已导入 ${added} 个常用收藏预设`, 'success');
+        renderModalContent(true);
+      } else if (action === 'cross-clear-list') {
+        const cfg = state.store.scanConfig;
+        if (cfg.mode === 'blacklist') cfg.blacklist = [];
+        else cfg.whitelist = [];
+        saveStore();
+        notify('已清空当前名单', 'info');
+        renderModalContent(true);
+      } else if (action === 'cross-toggle-cmp-preset') {
+        const n = target.dataset.preset;
+        if (state.crossCompareTargets.has(n)) state.crossCompareTargets.delete(n);
+        else state.crossCompareTargets.add(n);
+        renderModalContent(true);
+      } else if (action === 'cross-cmp-all') {
+        const pool = getActiveScanPool();
+        const selectable = pool.length > 0 ? pool : state.allNames;
+        state.crossCompareTargets.clear();
+        selectable.forEach((n) => {
+          if (n !== state.crossRefPreset) state.crossCompareTargets.add(n);
+        });
+        renderModalContent(true);
+      } else if (action === 'cross-cmp-none') {
+        state.crossCompareTargets.clear();
+        renderModalContent(true);
+      } else if (action === 'cross-run-compare') {
+        runCrossCompare();
+      } else if (action === 'cross-toggle-diff') {
+        const k = target.dataset.key;
+        if (state.crossExpandedDiffKeys.has(k)) state.crossExpandedDiffKeys.delete(k);
+        else state.crossExpandedDiffKeys.add(k);
+        renderModalContent(true);
+      } else if (action === 'cross-sync-diff') {
+        syncComparedDiff(target.dataset.key, target.dataset.dir);
+      } else if (action === 'cross-copy-missing') {
+        copyMissingComparedPrompt(target.dataset.type, Number(target.dataset.idx));
+      } else if (action === 'cross-copy-all-missing') {
+        copyAllMissingToTargets();
+      } else if (action === 'cross-toggle-same') {
+        state.crossCompareSameCollapsed = !state.crossCompareSameCollapsed;
+        renderModalContent(true);
+      } else if (action === 'cross-unify-state') {
+        unifyComparedPairState(target.dataset.pa, target.dataset.ia, target.dataset.pb, target.dataset.ib, target.dataset.mode);
+      } else if (action === 'cross-sync-meta') {
+        syncComparedPromptMeta(target.dataset.pa, target.dataset.ia, target.dataset.pb, target.dataset.ib);
+      } else if (action === 'cross-batch-preview') {
+        runCrossBatchPreview();
+      } else if (action === 'cross-batch-toggle-preset') {
+        const p = target.dataset.preset;
+        if (state.crossBatchSelectedPresets.has(p)) state.crossBatchSelectedPresets.delete(p);
+        else state.crossBatchSelectedPresets.add(p);
+        renderModalContent(true);
+      } else if (action === 'cross-batch-run') {
+        executeCrossBatchReplace();
+      } else if (action === 'cross-open-merge') {
+        const k = target.dataset.key;
+        if (state.crossMergeKey === k) {
+          state.crossMergeKey = null;
+        } else {
+          const item = state.crossCompareResult?.diffs?.find((d) => d.key === k);
+          state.crossMergeKey = k;
+          state.crossMergeDraft = item ? item.refEntry.content || '' : '';
+          state.crossExpandedDiffKeys.add(k);
+        }
+        renderModalContent(true);
+      } else if (action === 'cross-merge-load') {
+        const item = state.crossCompareResult?.diffs?.find((d) => d.key === target.dataset.key);
+        if (item) {
+          const s = target.dataset.src;
+          if (s === 'ref') state.crossMergeDraft = item.refEntry.content || '';
+          else if (s === 'target') state.crossMergeDraft = item.targetEntry.content || '';
+          else if (s === 'concat') {
+            state.crossMergeDraft = `${item.refEntry.content || ''}\n\n---\n\n${item.targetEntry.content || ''}`;
+          }
+          renderModalContent(true);
+        }
+      } else if (action === 'cross-merge-save') {
+        saveCrossMerge(target.dataset.key, target.dataset.target);
+      } else if (action === 'cross-batch-expand-preset') {
+        const p = target.dataset.preset;
+        if (state.crossBatchExpandedPresets.has(p)) state.crossBatchExpandedPresets.delete(p);
+        else state.crossBatchExpandedPresets.add(p);
+        renderModalContent(true);
+      } else if (action === 'cross-batch-edit-entry') {
+        const p = target.dataset.preset;
+        const id = target.dataset.id;
+        if (state.crossBatchEditTarget && state.crossBatchEditTarget.preset === p && state.crossBatchEditTarget.id === id) {
+          state.crossBatchEditTarget = null;
+          renderModalContent(true);
+        } else {
+          openCrossBatchInlineEdit(p, id);
+        }
+      } else if (action === 'cross-batch-edit-cancel') {
+        state.crossBatchEditTarget = null;
+        renderModalContent(true);
+      } else if (action === 'cross-batch-edit-save') {
+        saveCrossBatchInlineEdit();
+      } else if (action === 'toggle-preset-export') {
+        state.showPresetExportBar = !state.showPresetExportBar;
+        renderModalContent(true);
+      } else if (action === 'preset-export-copy') {
+        exportReadableText(state.currentPreset || '预设', state.prompts, false);
+      } else if (action === 'preset-export-txt') {
+        exportReadableText(state.currentPreset || '预设', state.prompts, true);
+      } else if (action === 'folder-export-text') {
+        const pData = getPresetStoreData(state.currentPreset);
+        const f = pData.folders.find((x) => x.id === target.dataset.id);
+        if (f) {
+          const members = state.prompts.filter((p) => (f.ids || []).includes(getPromptId(p)));
+          exportReadableText(`${state.currentPreset} - ${f.name}`, members, false);
+        }
+      } else if (action === 'toggle-sub-preview') {
+        const sid = target.dataset.id;
+        if (state.expandedSubIds.has(sid)) state.expandedSubIds.delete(sid);
+        else state.expandedSubIds.add(sid);
+        renderModalContent(true);
+      } else if (action === 'toggle-sub-unknown-rule') {
+        state.store.subPresetUnknownRule = state.store.subPresetUnknownRule === 'keep' ? 'off' : 'keep';
+        saveStore();
+        notify(
+          state.store.subPresetUnknownRule === 'off'
+            ? '未记录的新条目切子方案时将默认关闭（锁定条目不受影响）'
+            : '未记录的新条目切子方案时将保持原状态（不管）',
+          'info'
+        );
+        renderModalContent(true);
+      } else if (action === 'toggle-sub-eye') {
+        e.stopPropagation();
+        const sid = target.dataset.id;
+        if ((state.store.presetMaskMode || 'none') !== 'none') {
+          if (state.revealedSubIds.has(sid)) state.revealedSubIds.delete(sid);
+          else state.revealedSubIds.add(sid);
+        } else {
+          const pData = getPresetStoreData(state.currentPreset);
+          const sub = (pData.subPresets || []).find((s) => s.id === sid);
+          if (sub) {
+            sub.masked = !sub.masked;
+            saveStore();
+          }
+        }
+        renderModalContent(true);
+      } else if (action === 'bind-cur-chat') {
+        bindCurrentStateToScope('chat');
+      } else if (action === 'bind-cur-char') {
+        bindCurrentStateToScope('char');
+      } else if (action === 'bind-sub-chat') {
+        bindCurrentStateToScope('chat', target.dataset.id);
+      } else if (action === 'bind-sub-char') {
+        bindCurrentStateToScope('char', target.dataset.id);
+      } else if (action === 'restore-chat-bind') {
+        restoreScopeBinding('chat');
+      } else if (action === 'restore-char-bind') {
+        restoreScopeBinding('char');
+      } else if (action === 'unbind-chat') {
+        unbindScope('chat');
+      } else if (action === 'unbind-char') {
+        unbindScope('char');
+      } else if (action === 'toggle-last-chat-entries') {
+        state.showLastChatEntries = !state.showLastChatEntries;
+        renderModalContent(true);
+      } else if (action === 'restore-last-chat') {
+        e.stopPropagation();
+        const snap = getPresetStoreData(state.currentPreset).lastChatSnapshot;
+        if (snap && Array.isArray(snap.enabledIds)) {
+          applyEnabledIdsSnapshot(snap.enabledIds, '上次聊天使用的条目');
+        }
+      } else if (action === 'toggle-preset-audit') {
+        state.showPresetAuditBar = !state.showPresetAuditBar;
+        renderModalContent(true);
+      } else if (action === 'batch-move-folder') {
+        batchMoveSelectedToFolder(state.batchMoveFolderId);
+      } else if (action === 'toggle-batch-new-folder') {
+        state.batchNewFolderOpen = !state.batchNewFolderOpen;
+        renderModalContent(true);
+      } else if (action === 'toggle-batch-new-folder-exc') {
+        state.batchNewFolderExclusive = !state.batchNewFolderExclusive;
+        renderModalContent(true);
+      } else if (action === 'confirm-batch-new-folder') {
+        batchQuickCreateFolder();
+      } else if (action === 'cross-run-find') {
+        runCrossFindPrompts();
+      } else if (action === 'cross-find-toggle') {
+        toggleCrossFoundPrompt(target.dataset.preset, target.dataset.id);
+      } else if (action === 'cross-find-jump') {
+        jumpToCrossFoundPrompt(target.dataset.preset, target.dataset.id);
+      } else if (action === 'float-icon') {
+        state.store.floatingIcon = target.dataset.icon || '🧵';
+        saveStore();
+        updateFloatingButton();
+        renderModalContent(true);
+      } else if (action === 'prompt-filter') {
+        state.promptFilter = target.dataset.val;
+        renderModalContent(false);
+      } else if (action === 'toggle-prompt') {
+        togglePromptEnabled(target.dataset.id);
+      } else if (action === 'cycle-role') {
+        cyclePromptRole(target.dataset.id);
+      } else if (action === 'toggle-prompt-settings') {
+        const id = target.dataset.id;
+        if (state.expandedSettingsIds.has(id)) state.expandedSettingsIds.delete(id);
+        else state.expandedSettingsIds.add(id);
+        renderModalContent(true);
+      } else if (action === 'toggle-copy-panel') {
+        const id = target.dataset.id;
+        if (state.copyPanelId === id) {
+          state.copyPanelId = null;
+        } else {
+          state.copyPanelId = id;
+          state.copyTargetSearch = '';
+          state.copyTargetPresets.clear();
+          refreshPresetsLite();
+        }
+        renderModalContent(true);
+      } else if (action === 'close-copy-panel') {
+        state.copyPanelId = null;
+        renderModalContent(true);
+      } else if (action === 'dup-below') {
+        duplicatePromptBelow(target.dataset.id);
+      } else if (action === 'toggle-copy-target') {
+        const pName = target.dataset.preset;
+        if (state.copyTargetPresets.has(pName)) state.copyTargetPresets.delete(pName);
+        else state.copyTargetPresets.add(pName);
+        renderModalContent(true);
+      } else if (action === 'confirm-copy-presets') {
+        copyPromptToTargetPresets(target.dataset.id);
+      } else if (action === 'toggle-lock') {
+        togglePromptLock(target.dataset.id);
+      } else if (action === 'move-prompt-top') {
+        movePromptToEdge(target.dataset.id, 'top');
+      } else if (action === 'move-prompt-bottom') {
+        movePromptToEdge(target.dataset.id, 'bottom');
+      } else if (action === 'move-prompt-up') {
+        movePrompt(target.dataset.id, -1);
+      } else if (action === 'move-prompt-down') {
+        movePrompt(target.dataset.id, 1);
+      } else if (action === 'toggle-prompt-preview') {
+        const id = target.dataset.id;
+        if (state.expandedPreviewIds.has(id)) state.expandedPreviewIds.delete(id);
+        else state.expandedPreviewIds.add(id);
+        renderModalContent(true);
+      } else if (action === 'inline-preview-save') {
+        saveInlinePreviewPrompt(target.dataset.id);
+      } else if (action === 'toggle-single-find') {
+        state.singleFindOpen = !state.singleFindOpen;
+        renderModalContent(true);
+      } else if (action === 'single-replace-run') {
+        runSinglePromptReplace();
+      } else if (action === 'jump-edit') {
+        if (state.view === 'preset' && state.presetTab === 'prompts') {
+          state.promptsScrollTop = root.querySelector('#nnpr-body')?.scrollTop || 0;
+        }
+        const id = target.dataset.id;
+        const found = state.prompts.find((item) => getPromptId(item) === id);
+        if (found) {
+          state.selectedPromptId = id;
+          const dKey = `${state.currentPreset}:${id}`;
+          const inlineDraft = dKey in state.inlinePreviewDrafts ? state.inlinePreviewDrafts[dKey] : null;
+          const savedDraft = state.unsavedDrafts[dKey];
+          state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
+          state.singleDraftContent =
+            inlineDraft !== null ? inlineDraft : savedDraft ? savedDraft.content : found.content || '';
+          state.presetTab = 'replace';
+          state.replaceSubTab = 'single';
+          renderModalContent(false);
+        }
+      } else if (action === 'sub-snapshot') createSnapshotSubPreset();
+      else if (action === 'sub-new') startNewEmptySubPreset();
+      else if (action === 'sub-cancel') {
+        state.editingSubPreset = null;
+        renderModalContent(false);
+      } else if (action === 'sub-save') saveEditingSubPreset();
+      else if (action === 'sub-all') {
+        if (!state.editingSubPreset) return;
+        const val = target.dataset.val;
+        state.prompts.forEach((item) => {
+          state.editingSubPreset.rules[getPromptId(item)] = val;
+        });
+        renderModalContent(true);
+      } else if (action === 'set-rule') {
+        if (state.editingSubPreset) {
+          state.editingSubPreset.rules[target.dataset.id] = target.dataset.rule;
+          renderModalContent(true);
+        }
+      } else if (action === 'apply-sub') applySubPreset(target.dataset.id);
+      else if (action === 'edit-sub') startEditSubPreset(target.dataset.id);
+      else if (action === 'move-sub-up') moveSubPreset(target.dataset.id, -1);
+      else if (action === 'move-sub-down') moveSubPreset(target.dataset.id, 1);
+      else if (action === 'del-sub') deleteSubPreset(target.dataset.id);
+      else if (action === 'replace-sub') {
+        state.replaceSubTab = target.dataset.val;
+        renderModalContent(false);
+      } else if (action === 'insert-snippet') insertSnippet(target.dataset.snippet, target.dataset.target);
+      else if (action === 'single-copy-text') {
+        if (!state.singleDraftContent) {
+          notify('当前正文为空', 'warning');
+        } else {
+          copyTextToClipboard(state.singleDraftContent).then((ok) => {
+            notify(ok ? '已复制当前正文到剪贴板' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'error');
+          });
+        }
+      } else if (action === 'single-clear') {
+        if (!state.singleDraftContent) return;
+        if (WIN.confirm('确定要清空当前条目的全部正文内容吗？（需点击保存覆盖后才会写入预设）')) {
+          state.singleDraftContent = '';
+          renderModalContent(true);
+        }
+      } else if (action === 'single-save') saveSinglePrompt();
+      else if (action === 'batch-preview') computeBatchMatches();
+      else if (action === 'batch-run') executeBatchReplace();
+      else if (action === 'set-theme') {
+        state.store.theme = target.dataset.val;
+        saveStore();
+        renderModalContent(true);
+      } else if (action === 'set-preset-mask') {
+        const val = target.dataset.val;
+        if (['none', 'blur', 'first', 'hidden'].includes(val)) {
+          state.store.presetMaskMode = val;
+          state.revealedSubIds.clear();
+          saveStore();
+          renderModalContent(true);
+        }
+      } else if (action === 'toggle-btn-pos') {
+        const key = target.dataset.key;
+        state.store.buttons[key] = !state.store.buttons[key];
+        if (!state.store.buttons.wand && !state.store.buttons.extension && !state.store.buttons.floating) {
+          state.store.buttons.wand = true;
+          notify('至少保留一个入口，已保留魔法棒', 'warning');
+        }
+        saveStore();
+        mountEntryButtons();
+        renderModalContent(true);
+      } else if (action === 'float-corner') {
+        const c = target.dataset.corner;
+        if (c === 'tl') state.store.floatingPos = { top: 80, left: 16, right: null, bottom: null };
+        if (c === 'tr') state.store.floatingPos = { top: 80, left: null, right: 16, bottom: null };
+        if (c === 'bl') state.store.floatingPos = { top: null, left: 16, right: null, bottom: 90 };
+        if (c === 'br') state.store.floatingPos = { top: null, left: null, right: 16, bottom: 90 };
+        saveStore();
+        updateFloatingButton();
+      } else if (action === 'float-nudge') {
+        const dir = target.dataset.dir;
+        const step = 24;
+        const p = state.store.floatingPos;
+        if (dir === 'up') {
+          if (p.top != null) p.top = Math.max(8, p.top - step);
+          else p.bottom = (p.bottom ?? 90) + step;
+        } else if (dir === 'down') {
+          if (p.top != null) p.top = p.top + step;
+          else p.bottom = Math.max(8, (p.bottom ?? 90) - step);
+        } else if (dir === 'left') {
+          if (p.left != null) p.left = Math.max(8, p.left - step);
+          else p.right = (p.right ?? 16) + step;
+        } else if (dir === 'right') {
+          if (p.left != null) p.left = p.left + step;
+          else p.right = Math.max(8, (p.right ?? 16) - step);
+        }
+        saveStore();
+        updateFloatingButton();
+      } else if (action === 'export-backup') exportBackup();
+      else if (action === 'import-backup') root.querySelector('#nnpr-import-file')?.click();
+      else if (action === 'copy-backup-text') copyBackupText();
+      else if (action === 'toggle-paste-import') {
+        state.showPasteImport = !state.showPasteImport;
+        renderModalContent(true);
+      } else if (action === 'confirm-paste-import') importBackupFromText();
+    });
+
+    root.addEventListener('change', (e) => {
+      const el = e.target;
+      if (el.classList.contains('nnpr-set-role')) {
+        const id = el.dataset.id;
+        const p = state.prompts.find((item) => getPromptId(item) === id);
+        if (!p) return;
+        p.role = el.value;
+        queuePromptPatch(id, { role: el.value });
+        renderModalContent(true);
+      } else if (el.classList.contains('nnpr-set-postype')) {
+        const id = el.dataset.id;
+        const p = state.prompts.find((item) => getPromptId(item) === id);
+        if (!p) return;
+        const curPos = getPromptPositionInfo(p);
+        const nextPos = { ...curPos, type: el.value };
+        applyPromptPosition(p, nextPos);
+        queuePromptPatch(id, { position: nextPos });
+        renderModalContent(true);
+      }
+    });
+
+    root.addEventListener('input', (e) => {
+      const el = e.target;
+      if (el.classList.contains('nnpr-set-depth')) {
+        const id = el.dataset.id;
+        const p = state.prompts.find((item) => getPromptId(item) === id);
+        if (!p) return;
+        const curPos = getPromptPositionInfo(p);
+        const nextPos = { ...curPos, type: 'in_chat', depth: parseInt(el.value, 10) || 0 };
+        applyPromptPosition(p, nextPos);
+        queuePromptPatch(id, { position: nextPos });
+      } else if (el.classList.contains('nnpr-set-order')) {
+        const id = el.dataset.id;
+        const p = state.prompts.find((item) => getPromptId(item) === id);
+        if (!p) return;
+        const curPos = getPromptPositionInfo(p);
+        const nextPos = { ...curPos, type: 'in_chat', order: parseInt(el.value, 10) || 0 };
+        applyPromptPosition(p, nextPos);
+        queuePromptPatch(id, { position: nextPos });
+      }
+    });
+  }
+
+  function bindDynamicInputEvents(root) {
+    const bindSearch = (id, key, preserveScroll = false) => {
+      const input = root.querySelector(`#${id}`);
+      if (!input) return;
+      input.addEventListener('input', (e) => {
+        state[key] = e.target.value;
+        if (key === 'homeSearch') state.allPresetsLimit = PAGE_SIZE;
+        const pos = e.target.selectionStart;
+        renderModalContent(preserveScroll);
+        const nextEl = DOC.getElementById(id);
+        if (nextEl) {
+          nextEl.focus();
+          nextEl.setSelectionRange(pos, pos);
+        }
+      });
+    };
+
+    bindSearch('nnpr-home-search', 'homeSearch', false);
+    bindSearch('nnpr-prompt-search', 'promptSearch', false);
+    bindSearch('nnpr-sub-entry-search', 'subEntrySearch', false);
+    bindSearch('nnpr-copy-target-search', 'copyTargetSearch', true);
+    bindSearch('nnpr-batch-copy-search', 'batchCopySearch', true);
+    bindSearch('nnpr-folder-prompt-search', 'folderPromptSearch', true);
+    bindSearch('nnpr-cross-scope-search', 'crossScopeSearch', true);
+    bindSearch('nnpr-cross-cmp-search', 'crossCompareSearch', true);
+
+    root.querySelector('#nnpr-sub-name')?.addEventListener('input', (e) => {
+      if (state.editingSubPreset) state.editingSubPreset.name = e.target.value;
+    });
+    root.querySelector('#nnpr-folder-name')?.addEventListener('input', (e) => {
+      if (state.editingFolder) state.editingFolder.name = e.target.value;
+    });
+    root.querySelector('#nnpr-single-select')?.addEventListener('change', (e) => {
+      const id = e.target.value;
+      const found = state.prompts.find((item) => getPromptId(item) === id);
+      if (found) {
+        state.selectedPromptId = id;
+        const dKey = `${state.currentPreset}:${id}`;
+        const savedDraft = state.unsavedDrafts[dKey];
+        state.singleDraftName = savedDraft ? savedDraft.name : found.name || '';
+        state.singleDraftContent = savedDraft ? savedDraft.content : found.content || '';
+        renderModalContent(true);
+      }
+    });
+    root.querySelector('#nnpr-single-name')?.addEventListener('input', (e) => {
+      state.singleDraftName = e.target.value;
+      if (state.currentPreset && state.selectedPromptId) {
+        state.unsavedDrafts[`${state.currentPreset}:${state.selectedPromptId}`] = {
+          name: state.singleDraftName,
+          content: state.singleDraftContent,
+        };
+      }
+    });
+    root.querySelector('#nnpr-single-textarea')?.addEventListener('input', (e) => {
+      state.singleDraftContent = e.target.value;
+      if (state.currentPreset && state.selectedPromptId) {
+        state.unsavedDrafts[`${state.currentPreset}:${state.selectedPromptId}`] = {
+          name: state.singleDraftName,
+          content: state.singleDraftContent,
+        };
+      }
+      const infoEl = root.querySelector('#nnpr-single-token-info');
+      if (infoEl) {
+        infoEl.textContent = `约 ${e.target.value.length} 字 / ~${estimateTokens(e.target.value)} tokens`;
+      }
+    });
+    root.querySelectorAll('.nnpr-inline-preview-ta').forEach((ta) => {
+      ta.addEventListener('input', (e) => {
+        const pid = ta.dataset.id;
+        const val = e.target.value;
+        const dKey = `${state.currentPreset}:${pid}`;
+        state.inlinePreviewDrafts[dKey] = val;
+        const orig = state.prompts.find((item) => getPromptId(item) === pid);
+        if (orig) {
+          state.unsavedDrafts[dKey] = {
+            name: state.unsavedDrafts[dKey]?.name ?? orig.name ?? '',
+            content: val,
+          };
+        }
+        const infoEl = root.querySelector(`[data-preview-info="${CSS.escape ? CSS.escape(pid) : pid}"]`);
+        if (infoEl) {
+          const dirty = orig && val !== (orig.content || '');
+          infoEl.textContent = `📝 快速预览与修改 · 约 ${val.length} 字 / ~${estimateTokens(val)} tokens${
+            dirty ? ' · 未保存' : ''
+          }`;
+        }
+      });
+    });
+
+    const updateSingleFindCount = () => {
+      const cntEl = root.querySelector('#nnpr-single-find-count');
+      if (cntEl) {
+        cntEl.textContent = state.singleFindText
+          ? `匹配 ${countSingleFindMatches(state.singleDraftContent, state.singleFindText, state.singleFindCase)} 处`
+          : '输入查找词';
+      }
+    };
+    root.querySelector('#nnpr-single-find')?.addEventListener('input', (e) => {
+      state.singleFindText = e.target.value;
+      updateSingleFindCount();
+    });
+    root.querySelector('#nnpr-single-replace')?.addEventListener('input', (e) => {
+      state.singleReplaceText = e.target.value;
+    });
+    root.querySelector('#nnpr-single-find-case')?.addEventListener('change', (e) => {
+      state.singleFindCase = e.target.checked;
+      updateSingleFindCount();
+    });
+    root.querySelector('#nnpr-batch-find')?.addEventListener('input', (e) => {
+      state.batchFind = e.target.value;
+      state.batchPreview = null;
+    });
+    root.querySelector('#nnpr-batch-replace')?.addEventListener('input', (e) => {
+      state.batchReplace = e.target.value;
+    });
+    root.querySelector('#nnpr-batch-scope')?.addEventListener('change', (e) => {
+      state.batchScope = e.target.value;
+      state.batchPreview = null;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnpr-batch-case')?.addEventListener('change', (e) => {
+      state.batchCaseSensitive = e.target.checked;
+      state.batchPreview = null;
+      renderModalContent(true);
+    });
+
+    root.querySelector('#nnpr-new-prompt-name')?.addEventListener('input', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.name = e.target.value;
+    });
+    root.querySelector('#nnpr-new-prompt-role')?.addEventListener('change', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.role = e.target.value;
+    });
+    root.querySelector('#nnpr-new-prompt-postype')?.addEventListener('change', (e) => {
+      if (!state.creatingPrompt) return;
+      state.creatingPrompt.posType = e.target.value;
+      const show = e.target.value === 'in_chat';
+      const dEl = root.querySelector('#nnpr-new-prompt-depth');
+      const oEl = root.querySelector('#nnpr-new-prompt-order');
+      if (dEl) dEl.style.display = show ? '' : 'none';
+      if (oEl) oEl.style.display = show ? '' : 'none';
+    });
+    root.querySelector('#nnpr-new-prompt-depth')?.addEventListener('input', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.depth = parseInt(e.target.value, 10) || 0;
+    });
+    root.querySelector('#nnpr-new-prompt-order')?.addEventListener('input', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.order = parseInt(e.target.value, 10) || 0;
+    });
+    root.querySelector('#nnpr-new-prompt-insert')?.addEventListener('change', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.insertAt = e.target.value;
+    });
+    root.querySelector('#nnpr-new-prompt-folder')?.addEventListener('change', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.folderId = e.target.value;
+    });
+    root.querySelector('#nnpr-new-prompt-content')?.addEventListener('input', (e) => {
+      if (state.creatingPrompt) state.creatingPrompt.content = e.target.value;
+    });
+
+    root.querySelector('#nnpr-cross-ref-select')?.addEventListener('change', (e) => {
+      state.crossRefPreset = e.target.value;
+      state.crossCompareTargets.delete(state.crossRefPreset);
+      state.crossCompareResult = null;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnpr-cross-batch-find')?.addEventListener('input', (e) => {
+      state.crossBatchFind = e.target.value;
+      state.crossBatchPreview = null;
+    });
+    root.querySelector('#nnpr-cross-batch-replace')?.addEventListener('input', (e) => {
+      state.crossBatchReplace = e.target.value;
+    });
+    root.querySelector('#nnpr-cross-batch-scope')?.addEventListener('change', (e) => {
+      state.crossBatchScope = e.target.value;
+      state.crossBatchPreview = null;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnpr-cross-batch-case')?.addEventListener('change', (e) => {
+      state.crossBatchCase = e.target.checked;
+      state.crossBatchPreview = null;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnpr-paste-import-ta')?.addEventListener('input', (e) => {
+      state.pasteImportText = e.target.value;
+    });
+    root.querySelector('#nnpr-cross-merge-ta')?.addEventListener('input', (e) => {
+      state.crossMergeDraft = e.target.value;
+    });
+    root.querySelector('#nnpr-cross-batch-edit-ta')?.addEventListener('input', (e) => {
+      if (state.crossBatchEditTarget) state.crossBatchEditTarget.content = e.target.value;
+    });
+
+    root.querySelector('#nnpr-glass-opacity')?.addEventListener('input', (e) => {
+      state.store.glassOpacity = Number(e.target.value);
+      const valEl = root.querySelector('#nnpr-glass-op-val');
+      if (valEl) valEl.textContent = `${state.store.glassOpacity}%`;
+      applyGlassCustomStyle(root);
+      saveStore();
+    });
+    root.querySelector('#nnpr-glass-blur')?.addEventListener('input', (e) => {
+      state.store.glassBlur = Number(e.target.value);
+      const valEl = root.querySelector('#nnpr-glass-blur-val');
+      if (valEl) valEl.textContent = `${state.store.glassBlur}px`;
+      applyGlassCustomStyle(root);
+      saveStore();
+    });
+    root.querySelector('#nnpr-batch-folder-sel')?.addEventListener('change', (e) => {
+      state.batchMoveFolderId = e.target.value;
+      renderModalContent(true);
+    });
+    root.querySelector('#nnpr-batch-new-folder-name')?.addEventListener('input', (e) => {
+      state.batchNewFolderName = e.target.value;
+    });
+    root.querySelector('#nnpr-cross-find-input')?.addEventListener('input', (e) => {
+      state.crossFindQuery = e.target.value;
+    });
+    root.querySelector('#nnpr-cross-find-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runCrossFindPrompts();
+    });
+    root.querySelector('#nnpr-float-icon-input')?.addEventListener('input', (e) => {
+      const v = e.target.value.trim();
+      if (v) {
+        state.store.floatingIcon = v.slice(0, 4);
+        saveStore();
+        updateFloatingButton();
+      }
+    });
+    root.querySelector('#nnpr-float-size')?.addEventListener('input', (e) => {
+      state.store.floatingSize = Number(e.target.value);
+      const valEl = root.querySelector('#nnpr-float-size-val');
+      if (valEl) valEl.textContent = `${state.store.floatingSize}px`;
+      saveStore();
+      updateFloatingButton();
+    });
+    root.querySelector('#nnpr-float-idle-op')?.addEventListener('input', (e) => {
+      state.store.floatingIdleOpacity = Number(e.target.value);
+      const valEl = root.querySelector('#nnpr-float-idle-val');
+      if (valEl) valEl.textContent = `${state.store.floatingIdleOpacity}%`;
+      saveStore();
+      updateFloatingButton();
+    });
+    root.querySelector('#nnpr-import-file')?.addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (f) importBackup(f);
+    });
+  }
+
+  function init() {
+    injectStyles();
+    mountEntryButtons();
+
+    // 入口存在性自检重试（兼容手机端与慢加载场景：魔法棒 + 拓展栏 + 悬浮球）
+    let retries = 0;
+    const timer = setInterval(() => {
+      retries++;
+      const needWand = state.store.buttons.wand && !DOC.getElementById(WAND_BTN_ID);
+      const needExt = state.store.buttons.extension && !DOC.getElementById(EXT_PANEL_ID);
+      const needFloat = state.store.buttons.floating && !DOC.getElementById(FLOAT_BTN_ID);
+      if (needWand || needExt || needFloat) mountEntryButtons();
+      if ((!needWand && !needExt && !needFloat) || retries >= 20) clearInterval(timer);
+    }, 800);
+
+    WIN.addEventListener('resize', updateFloatingButton);
+
+    // 监听发消息事件，轻量记录「上次聊天开启的预设条目」快照（绝不自动改动任何开关或参数）
+    try {
+      const ctx = getSTContext();
+      const evSrc = ctx?.eventSource || WIN.eventSource;
+      const evTypes = ctx?.eventTypes || WIN.event_types || {};
+      if (evSrc && typeof evSrc.on === 'function') {
+        const sentEv = evTypes.MESSAGE_SENT || 'message_sent';
+        evSrc.on(sentEv, () => {
+          captureLastChatSnapshotForLoadedPreset();
+        });
+      }
+    } catch {
+      // ignore
+    }
+
+    // 对外暴露轻量联动桥
+    WIN.__NNPR_OPEN__ = openModal;
+    WIN.__NNPR_BRIDGE__ = {
+      version: VERSION,
+      name: APP_NAME,
+      open: (view = 'home') => openModal(view),
+      openPreset: async (presetName, tab = 'subpresets') => {
+        if (!presetName) {
+          openModal('home');
+          return;
+        }
+        openModal('home');
+        await openPreset(presetName);
+        if (['subpresets', 'prompts', 'replace'].includes(tab)) {
+          state.presetTab = tab;
+          renderModalContent(false);
+        }
+      },
+      refresh: () => {
+        refreshPresetsLite();
+        if (state.isOpen) {
+          if (state.view === 'preset' && state.currentPreset) refreshCurrentPreset(true);
+          else renderModalContent(true);
+        }
+      },
+    };
+  }
+
+  init();
+})();
